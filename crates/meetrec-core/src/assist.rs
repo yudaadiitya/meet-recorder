@@ -39,6 +39,7 @@ pub struct DraftResult {
     pub error: Option<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn ask(
     meetings: &[Meeting],
     question: &str,
@@ -212,6 +213,7 @@ pub fn ask(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn draft_followup(
     session_dir: &Path,
     item_id: &str,

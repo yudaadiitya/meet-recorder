@@ -70,7 +70,7 @@ impl Redactor {
             .map(|w| w.trim().to_string())
             .filter(|w| !w.is_empty())
             .collect();
-        secrets.sort_by(|a, b| b.len().cmp(&a.len()));
+        secrets.sort_by_key(|a| std::cmp::Reverse(a.len()));
         secrets.dedup();
         Self {
             secrets,

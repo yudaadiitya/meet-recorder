@@ -602,9 +602,11 @@ mod tests {
         let tmp = tempdir().unwrap();
         let state_dir = tmp.path().join("state");
         let sessions_root = state_dir.join("sessions");
-        let mut settings = Settings::default();
-        settings.user_name = Some("Yuda".into());
-        settings.stt_language = Some("en".into());
+        let settings = Settings {
+            user_name: Some("Yuda".into()),
+            stt_language: Some("en".into()),
+            ..Default::default()
+        };
 
         fs::create_dir_all(&state_dir).unwrap();
         fs::write(state_dir.join("vocabulary.txt"), "MeetRecorder <= meet recorder\n").unwrap();

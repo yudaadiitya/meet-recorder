@@ -9,7 +9,7 @@ use std::time::Instant;
 use meetrec_core::assist::{ask, draft_followup, AskResult, DraftResult};
 use meetrec_core::audio::capture::{
     begin_session, finish_session, platform_capabilities, AudioCaptureBackend, CaptureCapabilities,
-    CpalMicRecorder,
+    DualStreamRecorder,
 };
 use meetrec_core::export::{build_export, to_html, to_markdown};
 use meetrec_core::history::{
@@ -37,7 +37,7 @@ pub struct ActiveRecording {
     session_dir: Option<PathBuf>,
     session_id: Option<String>,
     started_at: Option<Instant>,
-    recorder: Option<CpalMicRecorder>,
+    recorder: Option<DualStreamRecorder>,
 }
 
 #[derive(Debug, Serialize)]
@@ -45,6 +45,16 @@ pub struct RecordingStatusPayload {
     pub recording: bool,
     pub session_id: Option<String>,
     pub elapsed_secs: u64,
+    pub mic_level: f32,
+    pub system_level: f32,
+    pub system_audio_active: bool,
+    pub system_audio_note: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct MeetingAudioFiles {
+    pub mic_path: Option<String>,
+    pub system_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -147,7 +157,7 @@ fn start_recording(
     let (session_dir, meta) =
         begin_session(&sessions_root, "manual", vis, clean_title).map_err(|e| e.to_string())?;
 
-    let mut recorder = CpalMicRecorder::new();
+    let mut recorder = DualStreamRecorder::new();
     if let Err(e) = recorder.start(&session_dir) {
         let _ = std::fs::remove_dir_all(&session_dir);
         return Err(e.to_string());
@@ -187,26 +197,54 @@ fn stop_recording(state: State<'_, Mutex<ActiveRecording>>) -> Result<String, St
 
 #[tauri::command]
 fn recording_status(state: State<'_, Mutex<ActiveRecording>>) -> RecordingStatusPayload {
-    let Ok(active) = state.lock() else {
-        return RecordingStatusPayload {
-            recording: false,
-            session_id: None,
-            elapsed_secs: 0,
-        };
+    let empty = RecordingStatusPayload {
+        recording: false,
+        session_id: None,
+        elapsed_secs: 0,
+        mic_level: 0.0,
+        system_level: 0.0,
+        system_audio_active: false,
+        system_audio_note: None,
     };
-    let recording = active.recorder.as_ref().is_some_and(|r| r.is_recording());
-    if !recording {
-        return RecordingStatusPayload {
-            recording: false,
-            session_id: None,
-            elapsed_secs: 0,
-        };
-    }
+    let Ok(active) = state.lock() else {
+        return empty;
+    };
+    let Some(recorder) = active.recorder.as_ref().filter(|r| r.is_recording()) else {
+        return empty;
+    };
+    let status = recorder.status();
     RecordingStatusPayload {
         recording: true,
         session_id: active.session_id.clone(),
         elapsed_secs: active.started_at.map(|t| t.elapsed().as_secs()).unwrap_or(0),
+        mic_level: status.mic_level,
+        system_level: status.system_level,
+        system_audio_active: status.system_audio_active,
+        system_audio_note: status.system_audio_note,
     }
+}
+
+#[tauri::command]
+fn get_meeting_audio_files(app: AppHandle, meeting_id: String) -> Result<MeetingAudioFiles, String> {
+    let dir = state_dir();
+    let settings = load_settings(&dir);
+    let roots = settings.session_roots(&dir);
+    let session_dir = find_session_dir(&roots, &meeting_id)?;
+
+    let _ = app.asset_protocol_scope().allow_directory(&session_dir, true);
+
+    let pick = |candidates: [&str; 2]| -> Option<String> {
+        candidates
+            .into_iter()
+            .map(|name| session_dir.join(name))
+            .find(|p| p.is_file())
+            .map(|p| p.to_string_lossy().into_owned())
+    };
+
+    Ok(MeetingAudioFiles {
+        mic_path: pick(["mic.wav", "mic.m4a"]),
+        system_path: pick(["system.wav", "system.m4a"]),
+    })
 }
 
 #[tauri::command]
@@ -522,6 +560,7 @@ pub fn run() {
             probe_engine,
             get_models_status,
             get_platform_info,
+            get_meeting_audio_files,
         ])
         .setup(|app| {
             let show = MenuItem::with_id(app, "open", "Open MeetRecorder", true, None::<&str>)?;
@@ -594,5 +633,6 @@ pub fn invoke_handler_list() -> &'static [&'static str] {
         "probe_engine",
         "get_models_status",
         "get_platform_info",
+        "get_meeting_audio_files",
     ]
 }

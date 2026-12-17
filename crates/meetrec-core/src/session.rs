@@ -341,6 +341,6 @@ pub fn scan_meetings(
             });
         }
     }
-    out.sort_by(|a, b| b.meta.started_at.cmp(&a.meta.started_at));
+    out.sort_by_key(|a| std::cmp::Reverse(a.meta.started_at));
     out
 }

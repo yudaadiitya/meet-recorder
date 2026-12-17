@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -16,6 +16,7 @@ import {
   Sparkles,
   Square,
   Sun,
+  Volume2,
 } from "lucide-react";
 import {
   ActionItemRow,
@@ -23,12 +24,14 @@ import {
   AskResult,
   CaptureCapabilities,
   DraftResult,
+  MeetingAudioFiles,
   MeetingDetailPayload,
   MeetingRow,
   ModelStatus,
   RecordingStatus,
   SearchHit,
   Settings,
+  toAssetUrl,
 } from "./api";
 import { AiOrb, OrbState } from "./components/AiOrb";
 
@@ -58,8 +61,12 @@ export default function App() {
   const [draft, setDraft] = useState<DraftResult | null>(null);
   const [drafting, setDrafting] = useState(false);
 
-  // Detail chapter filter / jump
+  // Detail chapter filter / jump + local audio playback
   const [activeLineId, setActiveLineId] = useState<number | null>(null);
+  const [audioFiles, setAudioFiles] = useState<MeetingAudioFiles>({ mic_path: null, system_path: null });
+  const [audioTrack, setAudioTrack] = useState<"system" | "mic">("system");
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const pendingSeekRef = useRef<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
   // Settings state
@@ -74,6 +81,10 @@ export default function App() {
     recording: false,
     session_id: null,
     elapsed_secs: 0,
+    mic_level: 0,
+    system_level: 0,
+    system_audio_active: false,
+    system_audio_note: null,
   });
   const [recBusy, setRecBusy] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
@@ -121,7 +132,7 @@ export default function App() {
       } catch {
         // ignore transient poll errors
       }
-    }, 1000);
+    }, 200);
     return () => clearInterval(timer);
   }, [recStatus.recording]);
 
@@ -144,16 +155,41 @@ export default function App() {
     setSelectedId(id);
     setTab("meeting");
     try {
-      const d = await api.getMeetingDetail(id);
+      const [d, files] = await Promise.all([
+        api.getMeetingDetail(id),
+        api.getMeetingAudioFiles(id),
+      ]);
       setDetail(d);
+      setAudioFiles(files);
+      setAudioTrack(files.system_path ? "system" : "mic");
       if (jumpToSeconds !== undefined) {
         const hit = d.lines.find((l) => l.start >= jumpToSeconds) ?? d.lines[0];
         setActiveLineId(hit?.id ?? null);
+        pendingSeekRef.current = jumpToSeconds;
       } else {
         setActiveLineId(null);
+        pendingSeekRef.current = null;
       }
     } catch (e) {
       setNotice(String(e));
+    }
+  };
+
+  const seekAudioTo = (secs: number, lineId?: number) => {
+    if (lineId !== undefined) {
+      setActiveLineId(lineId);
+    } else if (detail) {
+      const hit = detail.lines.find((l) => l.start >= secs) ?? detail.lines[0];
+      setActiveLineId(hit?.id ?? null);
+    }
+    const el = audioRef.current;
+    if (el) {
+      el.currentTime = Math.max(0, secs);
+      void el.play().catch(() => {
+        // ignore autoplay rejections if media is not yet ready
+      });
+    } else {
+      pendingSeekRef.current = Math.max(0, secs);
     }
   };
 
@@ -212,7 +248,15 @@ export default function App() {
     try {
       if (recStatus.recording) {
         const sessionId = await api.stopRecording();
-        setRecStatus({ recording: false, session_id: null, elapsed_secs: 0 });
+        setRecStatus({
+          recording: false,
+          session_id: null,
+          elapsed_secs: 0,
+          mic_level: 0,
+          system_level: 0,
+          system_audio_active: false,
+          system_audio_note: null,
+        });
         const hasWhisper = models.some((m) => m.group === "whisper" && m.installed);
         if (hasWhisper) {
           setTranscribing(true);
@@ -234,7 +278,20 @@ export default function App() {
         }
       } else {
         const sessionId = await api.startRecording();
-        setRecStatus({ recording: true, session_id: sessionId, elapsed_secs: 0 });
+        const status = await api.recordingStatus();
+        setRecStatus(
+          status.recording
+            ? status
+            : {
+                recording: true,
+                session_id: sessionId,
+                elapsed_secs: 0,
+                mic_level: 0,
+                system_level: 0,
+                system_audio_active: false,
+                system_audio_note: null,
+              }
+        );
         setNotice(`Recording started (${sessionId})`);
         setTimeout(() => setNotice(null), 2500);
       }
@@ -307,6 +364,14 @@ export default function App() {
     : asking || drafting || summarizing || transcribing
       ? "thinking"
       : "idle";
+
+  const levelPct = (v: number) => Math.min(100, Math.round(Math.sqrt(Math.max(0, v)) * 100));
+
+  const activeAudioPath =
+    audioTrack === "system"
+      ? audioFiles.system_path ?? audioFiles.mic_path
+      : audioFiles.mic_path ?? audioFiles.system_path;
+  const activeAudioSrc = activeAudioPath ? toAssetUrl(activeAudioPath) : null;
 
   return (
     <div className="shell">
@@ -382,6 +447,31 @@ export default function App() {
               )}
             </button>
 
+            {recStatus.recording && (
+              <div className="glass-card" style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }}>
+                  <span className="pill" title={recStatus.system_audio_note ?? undefined}>
+                    {recStatus.system_audio_active ? "Dual-Stream" : "Mic Only"}
+                  </span>
+                  <span style={{ color: "var(--text-2)" }}>{formatDuration(recStatus.elapsed_secs)}</span>
+                </div>
+                <div className="level-row" style={{ gridTemplateColumns: "34px 1fr 28px" }}>
+                  <span>Mic</span>
+                  <div className="level-track">
+                    <div className="level-fill" style={{ width: `${levelPct(recStatus.mic_level)}%` }} />
+                  </div>
+                  <span>{levelPct(recStatus.mic_level)}%</span>
+                </div>
+                <div className="level-row" style={{ gridTemplateColumns: "34px 1fr 28px" }}>
+                  <span>Sys</span>
+                  <div className="level-track">
+                    <div className="level-fill system" style={{ width: `${levelPct(recStatus.system_level)}%` }} />
+                  </div>
+                  <span>{recStatus.system_audio_active ? `${levelPct(recStatus.system_level)}%` : "—"}</span>
+                </div>
+              </div>
+            )}
+
             <div className="search-box">
               <Search size={13} color="var(--text-2)" />
               <input
@@ -445,7 +535,7 @@ export default function App() {
           {tab === "home" && (
             <div style={{ maxWidth: 740, margin: "0 auto", display: "flex", flexDirection: "column", gap: 20 }}>
               <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, paddingTop: 12 }}>
-                <AiOrb state={orbState} size={82} />
+                <AiOrb state={orbState} size={82} level={recStatus.recording ? recStatus.mic_level : 0} />
                 <h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>
                   Welcome back{settings?.user_name ? `, ${settings.user_name}` : ""}
                 </h1>
@@ -453,6 +543,36 @@ export default function App() {
                   {meetings.length} recorded meetings · {attention.length} open action items ·{" "}
                   {platform ? `${platform.backend_name} (${platform.os})` : "Pure Rust core"}
                 </p>
+                {recStatus.recording && (
+                  <div className="glass-card level-meter-card">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                      <strong style={{ fontSize: 12.5 }}>Live Audio Capture</strong>
+                      <span
+                        className={`pill ${recStatus.system_audio_active ? "" : "pill-medium"}`}
+                        title={recStatus.system_audio_note ?? undefined}
+                      >
+                        {recStatus.system_audio_active ? "System Audio Active" : "System Loopback Unavailable (Mic Only)"}
+                      </span>
+                    </div>
+                    <div className="level-row">
+                      <span>Mic</span>
+                      <div className="level-track">
+                        <div className="level-fill" style={{ width: `${levelPct(recStatus.mic_level)}%` }} />
+                      </div>
+                      <span>{levelPct(recStatus.mic_level)}%</span>
+                    </div>
+                    <div className="level-row">
+                      <span>System</span>
+                      <div className="level-track">
+                        <div className="level-fill system" style={{ width: `${levelPct(recStatus.system_level)}%` }} />
+                      </div>
+                      <span>{recStatus.system_audio_active ? `${levelPct(recStatus.system_level)}%` : "Off"}</span>
+                    </div>
+                    {recStatus.system_audio_note && (
+                      <span style={{ fontSize: 11, color: "var(--text-2)" }}>{recStatus.system_audio_note}</span>
+                    )}
+                  </div>
+                )}
                 <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center" }}>
                   <button
                     className={`btn ${recStatus.recording ? "" : "btn-primary"}`}
@@ -659,6 +779,62 @@ export default function App() {
                 </div>
               </div>
 
+              {activeAudioSrc && (
+                <div className="glass-card audio-player-card">
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 600 }}>
+                      <Volume2 size={15} color="var(--accent)" /> Session Audio
+                    </span>
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      {audioFiles.system_path && audioFiles.mic_path ? (
+                        <>
+                          <button
+                            className={`btn ${audioTrack === "system" ? "btn-primary" : ""}`}
+                            style={{ padding: "4px 10px", fontSize: 11.5 }}
+                            onClick={() => {
+                              if (audioRef.current) {
+                                pendingSeekRef.current = audioRef.current.currentTime;
+                              }
+                              setAudioTrack("system");
+                            }}
+                          >
+                            System Audio
+                          </button>
+                          <button
+                            className={`btn ${audioTrack === "mic" ? "btn-primary" : ""}`}
+                            style={{ padding: "4px 10px", fontSize: 11.5 }}
+                            onClick={() => {
+                              if (audioRef.current) {
+                                pendingSeekRef.current = audioRef.current.currentTime;
+                              }
+                              setAudioTrack("mic");
+                            }}
+                          >
+                            Microphone
+                          </button>
+                        </>
+                      ) : (
+                        <span className="pill">
+                          {audioFiles.system_path ? "System Audio" : "Microphone"}
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                  <audio
+                    ref={audioRef}
+                    controls
+                    preload="metadata"
+                    src={activeAudioSrc}
+                    onLoadedMetadata={(e) => {
+                      if (pendingSeekRef.current !== null) {
+                        e.currentTarget.currentTime = pendingSeekRef.current;
+                        pendingSeekRef.current = null;
+                      }
+                    }}
+                  />
+                </div>
+              )}
+
               <div className="grid-2">
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   {detail.chapters.length > 0 && (
@@ -677,8 +853,7 @@ export default function App() {
                                 : parts.length === 2
                                   ? parts[0] * 60 + parts[1]
                                   : 0;
-                            const hit = detail.lines.find((l) => l.start >= secs) ?? detail.lines[0];
-                            setActiveLineId(hit?.id ?? null);
+                            seekAudioTo(secs);
                           }}
                         >
                           <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
@@ -741,9 +916,16 @@ export default function App() {
                         }}
                       >
                         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 2 }}>
-                          <span>
-                            <strong style={{ color: "var(--cyan)" }}>{l.speaker}</strong>{" "}
-                            <span style={{ color: "var(--text-2)" }}>{l.at}</span>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <strong style={{ color: "var(--cyan)" }}>{l.speaker}</strong>
+                            <button
+                              type="button"
+                              className="timestamp-btn"
+                              title="Seek & play audio at this timestamp"
+                              onClick={() => seekAudioTo(l.start, l.id)}
+                            >
+                              {l.at}
+                            </button>
                           </span>
                           <button
                             className="btn"

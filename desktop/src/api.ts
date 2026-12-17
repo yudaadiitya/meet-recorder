@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke, isTauri as tauriIsTauri } from "@tauri-apps/api/core";
 
 export interface MeetingRow {
   id: string;
@@ -153,6 +153,15 @@ export interface RecordingStatus {
   recording: boolean;
   session_id: string | null;
   elapsed_secs: number;
+  mic_level: number;
+  system_level: number;
+  system_audio_active: boolean;
+  system_audio_note: string | null;
+}
+
+export interface MeetingAudioFiles {
+  mic_path: string | null;
+  system_path: string | null;
 }
 
 export interface TranscriptSegment {
@@ -171,7 +180,11 @@ export interface TranscriptDoc {
   segments: TranscriptSegment[];
 }
 
-const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+const isTauri = () =>
+  typeof window !== "undefined" && (tauriIsTauri() || "__TAURI_INTERNALS__" in window);
+
+export const toAssetUrl = (filePath: string) =>
+  isTauri() ? convertFileSrc(filePath) : filePath;
 
 export const api = {
   async listMeetings(days?: number, query?: string): Promise<MeetingRow[]> {
@@ -254,9 +267,23 @@ export const api = {
   },
   async recordingStatus(): Promise<RecordingStatus> {
     if (!isTauri()) {
-      return { recording: false, session_id: null, elapsed_secs: 0 };
+      return {
+        recording: false,
+        session_id: null,
+        elapsed_secs: 0,
+        mic_level: 0,
+        system_level: 0,
+        system_audio_active: false,
+        system_audio_note: null,
+      };
     }
     return invoke("recording_status");
+  },
+  async getMeetingAudioFiles(meetingId: string): Promise<MeetingAudioFiles> {
+    if (!isTauri()) {
+      return { mic_path: null, system_path: null };
+    }
+    return invoke("get_meeting_audio_files", { meetingId });
   },
   async summarizeMeeting(meetingId: string): Promise<SummaryDoc> {
     return invoke("summarize_meeting", { meetingId });

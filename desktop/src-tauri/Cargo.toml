@@ -3,6 +3,7 @@ name = "meetrec-desktop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [lib]
 name = "meetrec_desktop_lib"
@@ -17,4 +18,4 @@ chrono.workspace = true
 meetrec-core = { path = "../../crates/meetrec-core" }
 serde.workspace = true
 serde_json.workspace = true
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }

@@ -198,7 +198,7 @@ mod tests {
             None,
         );
 
-        let all = scan_meetings(&[sessions.clone()], None, true, None);
+        let all = scan_meetings(std::slice::from_ref(&sessions), None, true, None);
         let mut idx = SearchIndex::open(&state.join(INDEX_FILENAME)).unwrap();
         let st1 = idx.sync(&all, true).unwrap();
         assert_eq!(st1.indexed, 2);
@@ -346,8 +346,10 @@ mod tests {
         let s = strict_schema(&serde_json::json!({"type":"object","properties":{"x":{"type":"string"}}}));
         assert_eq!(s["additionalProperties"], false);
 
-        let mut cfg = Settings::default();
-        cfg.stt_language = Some("en".into());
+        let cfg = Settings {
+            stt_language: Some("en".into()),
+            ..Default::default()
+        };
         save_settings(tmp.path(), &cfg).unwrap();
         assert_eq!(load_settings(tmp.path()).effective_stt_language(), "en");
 

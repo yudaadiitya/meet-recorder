@@ -7,7 +7,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -183,11 +183,49 @@ where
     out
 }
 
+/// Compute normalized root-mean-square amplitude in `0.0..=1.0` from 16-bit PCM samples.
+pub fn compute_rms_i16(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let norm = (s as f64) / 32768.0;
+            norm * norm
+        })
+        .sum();
+    ((sum_sq / samples.len() as f64).sqrt() as f32).clamp(0.0, 1.0)
+}
+
+/// Returns true if a Linux `cpal` input device name represents a PipeWire/PulseAudio monitor source.
+pub fn is_linux_monitor_device_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    lower.contains(".monitor") || lower.contains("monitor of")
+}
+
+/// Returns true if a macOS `cpal` input device name represents a virtual loopback/aggregate device.
+pub fn is_macos_loopback_device_name(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    ["blackhole", "loopback", "soundflower", "aggregate"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
+fn device_display_name(device: &cpal::Device) -> String {
+    device
+        .description()
+        .ok()
+        .map(|d| d.name().to_string())
+        .unwrap_or_else(|| device.to_string())
+}
+
 fn build_typed_stream<T>(
     device: &cpal::Device,
     config: &cpal::StreamConfig,
     channels: usize,
     tx: mpsc::Sender<Vec<i16>>,
+    level: Arc<AtomicU32>,
 ) -> Result<cpal::Stream>
 where
     T: cpal::SizedSample,
@@ -201,6 +239,8 @@ where
         move |data: &[T], _: &cpal::InputCallbackInfo| {
             let mono = downmix_to_mono_i16(data, channels);
             if !mono.is_empty() {
+                let rms = compute_rms_i16(&mono);
+                level.store(rms.to_bits(), Ordering::Relaxed);
                 let _ = tx.send(mono);
             }
         },
@@ -210,17 +250,216 @@ where
     Ok(stream)
 }
 
+fn build_stream_from_config(
+    device: &cpal::Device,
+    supported: cpal::SupportedStreamConfig,
+    tx: mpsc::Sender<Vec<i16>>,
+    level: Arc<AtomicU32>,
+) -> Result<(cpal::Stream, u32)> {
+    let channels = supported.channels() as usize;
+    let sample_rate = supported.sample_rate();
+    let sample_format = supported.sample_format();
+    let stream_config: cpal::StreamConfig = supported.into();
+    let stream = match sample_format {
+        SampleFormat::I8 => build_typed_stream::<i8>(device, &stream_config, channels, tx, level)?,
+        SampleFormat::I16 => build_typed_stream::<i16>(device, &stream_config, channels, tx, level)?,
+        SampleFormat::I32 => build_typed_stream::<i32>(device, &stream_config, channels, tx, level)?,
+        SampleFormat::U8 => build_typed_stream::<u8>(device, &stream_config, channels, tx, level)?,
+        SampleFormat::U16 => build_typed_stream::<u16>(device, &stream_config, channels, tx, level)?,
+        SampleFormat::U32 => build_typed_stream::<u32>(device, &stream_config, channels, tx, level)?,
+        SampleFormat::F32 => build_typed_stream::<f32>(device, &stream_config, channels, tx, level)?,
+        SampleFormat::F64 => build_typed_stream::<f64>(device, &stream_config, channels, tx, level)?,
+        other => bail!("Unsupported audio sample format: {other:?}"),
+    };
+    Ok((stream, sample_rate))
+}
+
+fn open_mic_stream(
+    tx: mpsc::Sender<Vec<i16>>,
+    level: Arc<AtomicU32>,
+) -> Result<(cpal::Stream, u32, Option<String>)> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .context("No default microphone input device found")?;
+    let supported = device
+        .default_input_config()
+        .context("Failed to query default microphone input config")?;
+    let (stream, sample_rate) = build_stream_from_config(&device, supported, tx, level)?;
+    stream.play()?;
+    Ok((stream, sample_rate, None))
+}
+
+fn open_system_loopback_stream(
+    tx: mpsc::Sender<Vec<i16>>,
+    level: Arc<AtomicU32>,
+) -> Result<(cpal::Stream, u32, Option<String>)> {
+    #[cfg(target_os = "windows")]
+    {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .context("No default Windows audio output device found for WASAPI loopback")?;
+        let dev_name = device_display_name(&device);
+        let supported = device
+            .default_output_config()
+            .with_context(|| format!("Failed to query WASAPI loopback config for \"{dev_name}\""))?;
+        let (stream, sample_rate) = build_stream_from_config(&device, supported, tx, level)?;
+        stream.play()?;
+        Ok((
+            stream,
+            sample_rate,
+            Some(format!("WASAPI loopback active ({dev_name})")),
+        ))
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let host = cpal::default_host();
+        let devices = host
+            .input_devices()
+            .context("Failed to enumerate Linux audio input devices")?;
+        let mut found = None;
+        for dev in devices {
+            let name = device_display_name(&dev);
+            if is_linux_monitor_device_name(&name) {
+                found = Some((dev, name));
+                break;
+            }
+        }
+        let (device, dev_name) = found.context(
+            "No PipeWire/PulseAudio monitor source found (device containing '.monitor' or 'Monitor of')",
+        )?;
+        let supported = device
+            .default_input_config()
+            .with_context(|| format!("Failed to query monitor input config for \"{dev_name}\""))?;
+        let (stream, sample_rate) = build_stream_from_config(&device, supported, tx, level)?;
+        stream.play()?;
+        Ok((
+            stream,
+            sample_rate,
+            Some(format!("PipeWire/PulseAudio monitor active ({dev_name})")),
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let host = cpal::default_host();
+        let devices = host
+            .input_devices()
+            .context("Failed to enumerate macOS audio input devices")?;
+        let mut found = None;
+        for dev in devices {
+            let name = device_display_name(&dev);
+            if is_macos_loopback_device_name(&name) {
+                found = Some((dev, name));
+                break;
+            }
+        }
+        let (device, dev_name) = found.context(
+            "CoreAudio Process Tap not attached (no virtual loopback device such as BlackHole, Loopback, Soundflower, or Aggregate found); recording mic-only",
+        )?;
+        let supported = device
+            .default_input_config()
+            .with_context(|| format!("Failed to query loopback input config for \"{dev_name}\""))?;
+        let (stream, sample_rate) = build_stream_from_config(&device, supported, tx, level)?;
+        stream.play()?;
+        Ok((
+            stream,
+            sample_rate,
+            Some(format!(
+                "Loopback device active ({dev_name}); CoreAudio Process Tap hook ready"
+            )),
+        ))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = (tx, level);
+        bail!("System audio loopback is not supported on {}", std::env::consts::OS);
+    }
+}
+
+fn spawn_wav_capture_worker<F, S>(
+    wav_path: PathBuf,
+    stop_flag: Arc<AtomicBool>,
+    level: Arc<AtomicU32>,
+    open_fn: F,
+) -> Result<(JoinHandle<Result<()>>, Option<String>)>
+where
+    F: FnOnce(mpsc::Sender<Vec<i16>>, Arc<AtomicU32>) -> Result<(S, u32, Option<String>)>
+        + Send
+        + 'static,
+{
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<Option<String>>>(1);
+    let handle = thread::spawn(move || -> Result<()> {
+        let (tx, rx) = mpsc::channel::<Vec<i16>>();
+        let init = (|| -> Result<(S, StreamingWavWriter, Option<String>)> {
+            let (stream, sample_rate, note) = open_fn(tx, Arc::clone(&level))?;
+            let writer = StreamingWavWriter::create(&wav_path, sample_rate)?;
+            Ok((stream, writer, note))
+        })();
+
+        let (stream, mut writer, _note) = match init {
+            Ok(v) => {
+                let note = v.2.clone();
+                let _ = ready_tx.send(Ok(note));
+                v
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                let _ = ready_tx.send(Err(anyhow::anyhow!(msg.clone())));
+                level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                return Err(anyhow::anyhow!(msg));
+            }
+        };
+
+        while !stop_flag.load(Ordering::SeqCst) {
+            match rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(chunk) => writer.write_mono_i16(&chunk)?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+
+        drop(stream);
+        while let Ok(chunk) = rx.try_recv() {
+            writer.write_mono_i16(&chunk)?;
+        }
+        writer.finalize()?;
+        level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        Ok(())
+    });
+
+    match ready_rx.recv() {
+        Ok(Ok(note)) => Ok((handle, note)),
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => {
+            let _ = handle.join();
+            bail!("Capture worker failed to start")
+        }
+    }
+}
+
 /// Cross-platform microphone recorder using `cpal`, streaming mono 16-bit PCM to `<session_dir>/mic.wav`.
 #[derive(Default)]
 pub struct CpalMicRecorder {
     recording: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    mic_level: Arc<AtomicU32>,
     worker: Option<JoinHandle<Result<()>>>,
 }
 
 impl CpalMicRecorder {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn mic_level(&self) -> f32 {
+        f32::from_bits(self.mic_level.load(Ordering::Relaxed))
     }
 }
 
@@ -237,87 +476,17 @@ impl AudioCaptureBackend for CpalMicRecorder {
         if self.is_recording() {
             bail!("Microphone recording is already in progress");
         }
-        let wav_path = session_dir.join("mic.wav");
-        let recording = Arc::clone(&self.recording);
-        let stop_flag = Arc::clone(&self.stop_flag);
-        stop_flag.store(false, Ordering::SeqCst);
-
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
-        let handle = thread::spawn(move || -> Result<()> {
-            let init = (|| -> Result<(cpal::Stream, mpsc::Receiver<Vec<i16>>, StreamingWavWriter)> {
-                let host = cpal::default_host();
-                let device = host
-                    .default_input_device()
-                    .context("No default microphone input device found")?;
-                let supported = device
-                    .default_input_config()
-                    .context("Failed to query default microphone input config")?;
-                let channels = supported.channels() as usize;
-                let sample_rate = supported.sample_rate();
-                let sample_format = supported.sample_format();
-                let stream_config: cpal::StreamConfig = supported.into();
-
-                let writer = StreamingWavWriter::create(&wav_path, sample_rate)?;
-                let (tx, rx) = mpsc::channel::<Vec<i16>>();
-                let stream = match sample_format {
-                    SampleFormat::I8 => build_typed_stream::<i8>(&device, &stream_config, channels, tx)?,
-                    SampleFormat::I16 => build_typed_stream::<i16>(&device, &stream_config, channels, tx)?,
-                    SampleFormat::I32 => build_typed_stream::<i32>(&device, &stream_config, channels, tx)?,
-                    SampleFormat::U8 => build_typed_stream::<u8>(&device, &stream_config, channels, tx)?,
-                    SampleFormat::U16 => build_typed_stream::<u16>(&device, &stream_config, channels, tx)?,
-                    SampleFormat::U32 => build_typed_stream::<u32>(&device, &stream_config, channels, tx)?,
-                    SampleFormat::F32 => build_typed_stream::<f32>(&device, &stream_config, channels, tx)?,
-                    SampleFormat::F64 => build_typed_stream::<f64>(&device, &stream_config, channels, tx)?,
-                    other => bail!("Unsupported microphone sample format: {other:?}"),
-                };
-                stream.play()?;
-                Ok((stream, rx, writer))
-            })();
-
-            let (stream, rx, mut writer) = match init {
-                Ok(v) => {
-                    recording.store(true, Ordering::SeqCst);
-                    let _ = ready_tx.send(Ok(()));
-                    v
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    let _ = ready_tx.send(Err(anyhow::anyhow!(msg.clone())));
-                    return Err(anyhow::anyhow!(msg));
-                }
-            };
-
-            while !stop_flag.load(Ordering::SeqCst) {
-                match rx.recv_timeout(Duration::from_millis(200)) {
-                    Ok(chunk) => writer.write_mono_i16(&chunk)?,
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                }
-            }
-
-            drop(stream);
-            while let Ok(chunk) = rx.try_recv() {
-                writer.write_mono_i16(&chunk)?;
-            }
-            writer.finalize()?;
-            recording.store(false, Ordering::SeqCst);
-            Ok(())
-        });
-
-        match ready_rx.recv() {
-            Ok(Ok(())) => {
-                self.worker = Some(handle);
-                Ok(())
-            }
-            Ok(Err(e)) => {
-                let _ = handle.join();
-                Err(e)
-            }
-            Err(_) => {
-                let _ = handle.join();
-                bail!("Capture worker failed to start")
-            }
-        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+        self.mic_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        let (handle, _) = spawn_wav_capture_worker(
+            session_dir.join("mic.wav"),
+            Arc::clone(&self.stop_flag),
+            Arc::clone(&self.mic_level),
+            open_mic_stream,
+        )?;
+        self.worker = Some(handle);
+        self.recording.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
@@ -330,7 +499,160 @@ impl AudioCaptureBackend for CpalMicRecorder {
             Ok(())
         };
         self.recording.store(false, Ordering::SeqCst);
+        self.mic_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
         res
+    }
+
+    fn is_recording(&self) -> bool {
+        self.recording.load(Ordering::SeqCst)
+    }
+}
+
+/// Snapshot of live dual-stream recording state and RMS levels.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DualStreamStatus {
+    pub recording: bool,
+    pub mic_level: f32,
+    pub system_level: f32,
+    pub system_audio_active: bool,
+    pub system_audio_note: Option<String>,
+}
+
+/// Dual-track recorder capturing microphone (`mic.wav`) and OS-appropriate system audio
+/// loopback (`system.wav`) with atomic live RMS levels and graceful mic-only fallback.
+#[derive(Default)]
+pub struct DualStreamRecorder {
+    recording: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
+    mic_level: Arc<AtomicU32>,
+    system_level: Arc<AtomicU32>,
+    system_audio_active: Arc<AtomicBool>,
+    system_audio_note: Option<String>,
+    mic_worker: Option<JoinHandle<Result<()>>>,
+    system_worker: Option<JoinHandle<Result<()>>>,
+}
+
+impl DualStreamRecorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn mic_level(&self) -> f32 {
+        f32::from_bits(self.mic_level.load(Ordering::Relaxed))
+    }
+
+    pub fn system_level(&self) -> f32 {
+        f32::from_bits(self.system_level.load(Ordering::Relaxed))
+    }
+
+    pub fn system_audio_active(&self) -> bool {
+        self.system_audio_active.load(Ordering::SeqCst)
+    }
+
+    pub fn system_audio_note(&self) -> Option<&str> {
+        self.system_audio_note.as_deref()
+    }
+
+    pub fn status(&self) -> DualStreamStatus {
+        DualStreamStatus {
+            recording: self.is_recording(),
+            mic_level: self.mic_level(),
+            system_level: self.system_level(),
+            system_audio_active: self.system_audio_active(),
+            system_audio_note: self.system_audio_note.clone(),
+        }
+    }
+
+    /// Start dual-stream capture using custom stream openers (enables hardware-free unit testing).
+    pub fn start_with<FMic, SMic, FSys, SSys>(
+        &mut self,
+        session_dir: &Path,
+        open_mic: FMic,
+        open_system: FSys,
+    ) -> Result<()>
+    where
+        FMic: FnOnce(mpsc::Sender<Vec<i16>>, Arc<AtomicU32>) -> Result<(SMic, u32, Option<String>)>
+            + Send
+            + 'static,
+        FSys: FnOnce(mpsc::Sender<Vec<i16>>, Arc<AtomicU32>) -> Result<(SSys, u32, Option<String>)>
+            + Send
+            + 'static,
+    {
+        if self.is_recording() {
+            bail!("Recording is already in progress");
+        }
+        self.stop_flag.store(false, Ordering::SeqCst);
+        self.mic_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.system_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.system_audio_active.store(false, Ordering::SeqCst);
+        self.system_audio_note = None;
+
+        let (mic_handle, _) = spawn_wav_capture_worker(
+            session_dir.join("mic.wav"),
+            Arc::clone(&self.stop_flag),
+            Arc::clone(&self.mic_level),
+            open_mic,
+        )?;
+
+        match spawn_wav_capture_worker(
+            session_dir.join("system.wav"),
+            Arc::clone(&self.stop_flag),
+            Arc::clone(&self.system_level),
+            open_system,
+        ) {
+            Ok((sys_handle, note)) => {
+                self.system_audio_active.store(true, Ordering::SeqCst);
+                self.system_audio_note = note;
+                self.system_worker = Some(sys_handle);
+            }
+            Err(err) => {
+                self.system_audio_active.store(false, Ordering::SeqCst);
+                self.system_audio_note = Some(err.to_string());
+                self.system_worker = None;
+            }
+        }
+
+        self.mic_worker = Some(mic_handle);
+        self.recording.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Drop for DualStreamRecorder {
+    fn drop(&mut self) {
+        if self.is_recording() {
+            let _ = self.stop();
+        }
+    }
+}
+
+impl AudioCaptureBackend for DualStreamRecorder {
+    fn start(&mut self, session_dir: &Path) -> Result<()> {
+        self.start_with(session_dir, open_mic_stream, open_system_loopback_stream)
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let mic_res = if let Some(handle) = self.mic_worker.take() {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("Microphone capture thread panicked"))?
+        } else {
+            Ok(())
+        };
+        let sys_res = if let Some(handle) = self.system_worker.take() {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("System loopback capture thread panicked"))?
+        } else {
+            Ok(())
+        };
+        self.recording.store(false, Ordering::SeqCst);
+        self.system_audio_active.store(false, Ordering::SeqCst);
+        self.mic_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        self.system_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+        mic_res?;
+        sys_res
     }
 
     fn is_recording(&self) -> bool {
@@ -445,5 +767,131 @@ mod tests {
         let finished = finish_session(&dir1).unwrap();
         assert_eq!(finished.status, "recorded");
         assert!(finished.ended_at.is_some());
+    }
+
+    #[test]
+    fn compute_rms_i16_tracks_silence_half_and_full_scale() {
+        assert_eq!(compute_rms_i16(&[]), 0.0);
+        assert_eq!(compute_rms_i16(&[0, 0, 0, 0]), 0.0);
+
+        let half = compute_rms_i16(&[16_384, -16_384, 16_384, -16_384]);
+        assert!((half - 0.5).abs() < 0.001, "expected ~0.5, got {half}");
+
+        let full = compute_rms_i16(&[i16::MIN, 32_767]);
+        assert!((0.99..=1.0).contains(&full), "expected ~1.0, got {full}");
+    }
+
+    #[test]
+    fn loopback_device_name_matchers_cover_linux_and_macos() {
+        assert!(is_linux_monitor_device_name("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor"));
+        assert!(is_linux_monitor_device_name("Monitor of Built-in Audio Analog Stereo"));
+        assert!(!is_linux_monitor_device_name("Built-in Microphone"));
+
+        assert!(is_macos_loopback_device_name("BlackHole 2ch"));
+        assert!(is_macos_loopback_device_name("Rogue Amoeba Loopback Audio"));
+        assert!(is_macos_loopback_device_name("Soundflower (2ch)"));
+        assert!(is_macos_loopback_device_name("MeetRecorder Aggregate Device"));
+        assert!(!is_macos_loopback_device_name("MacBook Pro Microphone"));
+    }
+
+    #[test]
+    fn dual_stream_recorder_writes_both_tracks_and_updates_atomic_levels() {
+        let tmp = tempdir().unwrap();
+        let session_dir = tmp.path().join("session");
+        fs::create_dir_all(&session_dir).unwrap();
+
+        let mut rec = DualStreamRecorder::new();
+        rec.start_with(
+            &session_dir,
+            |tx, lvl| {
+                let samples = vec![16_384_i16; 800];
+                lvl.store(compute_rms_i16(&samples).to_bits(), Ordering::Relaxed);
+                tx.send(samples).unwrap();
+                Ok((tx, 16_000, None))
+            },
+            |tx, lvl| {
+                let samples = vec![8_192_i16; 800];
+                lvl.store(compute_rms_i16(&samples).to_bits(), Ordering::Relaxed);
+                tx.send(samples).unwrap();
+                Ok((tx, 16_000, Some("Loopback active".into())))
+            },
+        )
+        .unwrap();
+
+        assert!(rec.is_recording());
+        assert!(rec.system_audio_active());
+        assert_eq!(rec.system_audio_note(), Some("Loopback active"));
+        assert!((rec.mic_level() - 0.5).abs() < 0.01);
+        assert!((rec.system_level() - 0.25).abs() < 0.01);
+
+        rec.stop().unwrap();
+        assert!(!rec.is_recording());
+        assert!(!rec.system_audio_active());
+        assert_eq!(rec.mic_level(), 0.0);
+        assert_eq!(rec.system_level(), 0.0);
+
+        let (mic_samples, mic_rate) = read_wav_mono(&session_dir.join("mic.wav")).unwrap();
+        let (sys_samples, sys_rate) = read_wav_mono(&session_dir.join("system.wav")).unwrap();
+        assert_eq!(mic_rate, 16_000);
+        assert_eq!(sys_rate, 16_000);
+        assert_eq!(mic_samples.len(), 800);
+        assert_eq!(sys_samples.len(), 800);
+    }
+
+    #[test]
+    fn dual_stream_recorder_gracefully_falls_back_to_mic_only_when_loopback_fails() {
+        let tmp = tempdir().unwrap();
+        let session_dir = tmp.path().join("session_fallback");
+        fs::create_dir_all(&session_dir).unwrap();
+
+        let mut rec = DualStreamRecorder::new();
+        rec.start_with(
+            &session_dir,
+            |tx, lvl| {
+                let samples = vec![16_384_i16; 400];
+                lvl.store(compute_rms_i16(&samples).to_bits(), Ordering::Relaxed);
+                tx.send(samples).unwrap();
+                Ok((tx, 16_000, None))
+            },
+            |_tx, _lvl| -> Result<((), u32, Option<String>)> {
+                bail!("No loopback device installed")
+            },
+        )
+        .unwrap();
+
+        assert!(rec.is_recording());
+        assert!(!rec.system_audio_active());
+        assert_eq!(rec.system_level(), 0.0);
+        assert!(rec
+            .system_audio_note()
+            .is_some_and(|n| n.contains("No loopback device installed")));
+        assert!((rec.mic_level() - 0.5).abs() < 0.01);
+
+        rec.stop().unwrap();
+        assert!(!rec.is_recording());
+        assert!(session_dir.join("mic.wav").is_file());
+        assert!(!session_dir.join("system.wav").exists());
+    }
+
+    #[test]
+    fn dual_stream_recorder_errors_when_mic_stream_fails() {
+        let tmp = tempdir().unwrap();
+        let session_dir = tmp.path().join("session_fail");
+        fs::create_dir_all(&session_dir).unwrap();
+
+        let mut rec = DualStreamRecorder::new();
+        let err = rec
+            .start_with(
+                &session_dir,
+                |_tx, _lvl| -> Result<((), u32, Option<String>)> {
+                    bail!("No default mic")
+                },
+                |_tx, _lvl| -> Result<((), u32, Option<String>)> {
+                    Ok(((), 16_000, None))
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("No default mic"));
+        assert!(!rec.is_recording());
     }
 }
