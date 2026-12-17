@@ -3,6 +3,7 @@
 pub mod assist;
 pub mod audio;
 pub mod config_files;
+pub mod detector;
 pub mod doctor;
 pub mod export;
 pub mod history;

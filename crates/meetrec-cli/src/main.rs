@@ -12,7 +12,7 @@ use meetrec_core::export::{build_export, to_html, to_markdown};
 use meetrec_core::history::{action_items, chapters, meeting_row, transcript_slice};
 use meetrec_core::llm::{probe_openai_compat, EngineConfig};
 use meetrec_core::mcp::serve_stdio;
-use meetrec_core::models::{catalog, download_model, models_status};
+use meetrec_core::models::{download_model_with_progress, models_status};
 use meetrec_core::paths::default_state_dir;
 use meetrec_core::pipeline::{import_wav, process_session, retention_cleanup};
 use meetrec_core::redact::load_secret_words;
@@ -433,15 +433,16 @@ fn main() -> Result<()> {
         Commands::Models { download } => {
             let mdir = settings.resolved_models_dir(&state_dir);
             if let Some(id) = download {
-                let spec = catalog()
-                    .into_iter()
-                    .find(|m| m.id == id)
-                    .ok_or_else(|| anyhow::anyhow!("unknown model id: {id}"))?;
-                let path = download_model(&spec, &mdir, |done, total| {
-                    eprint!("\rDownloading {}: {:.1}%", spec.id, (done as f64 / total as f64) * 100.0);
+                let status = download_model_with_progress(&mdir, &id, |done, total| {
+                    let pct = if total == 0 {
+                        0.0
+                    } else {
+                        (done as f64 / total as f64) * 100.0
+                    };
+                    eprint!("\rDownloading {id}: {pct:.1}%");
                 })?;
                 eprintln!();
-                println!("Ready: {}", path.display());
+                println!("Ready: {}", status.path.display());
             } else {
                 println!("{}", serde_json::to_string_pretty(&models_status(&mdir))?);
             }

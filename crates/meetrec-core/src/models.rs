@@ -9,6 +9,8 @@ use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+const PROGRESS_STEP_BYTES: u64 = 256 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelSpec {
     pub id: String,
@@ -110,18 +112,74 @@ pub fn verify_sha256(path: &Path, expected_hex: &str) -> Result<bool> {
     Ok(got.eq_ignore_ascii_case(expected_hex))
 }
 
-/// Resumable download with SHA-256 verification.
-pub fn download_model<F>(spec: &ModelSpec, models_dir: &Path, mut on_progress: F) -> Result<PathBuf>
+fn copy_stream_with_progress<R, W, F>(
+    reader: &mut R,
+    writer: &mut W,
+    initial_bytes: u64,
+    total_bytes: u64,
+    on_progress: &mut F,
+) -> Result<u64>
+where
+    R: Read,
+    W: Write,
+    F: FnMut(u64, u64),
+{
+    let mut done = initial_bytes;
+    let mut last_reported = initial_bytes;
+    if initial_bytes > 0 {
+        on_progress(done, total_bytes);
+    }
+
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        done += n as u64;
+        if done.saturating_sub(last_reported) >= PROGRESS_STEP_BYTES || done >= total_bytes {
+            last_reported = done;
+            on_progress(done, total_bytes);
+        }
+    }
+    if last_reported != done {
+        on_progress(done, total_bytes);
+    }
+    Ok(done)
+}
+
+fn find_model_status(models_dir: &Path, id: &str) -> Result<ModelStatus> {
+    models_status(models_dir)
+        .into_iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| anyhow::anyhow!("Model {id} status missing"))
+}
+
+/// Resumable download with SHA-256 verification and throttled progress callbacks.
+pub fn download_model_with_progress<F>(
+    models_dir: &Path,
+    id: &str,
+    mut on_progress: F,
+) -> Result<ModelStatus>
 where
     F: FnMut(u64, u64),
 {
+    let spec = catalog()
+        .into_iter()
+        .find(|m| m.id == id)
+        .ok_or_else(|| anyhow::anyhow!("Unknown model id: {id}"))?;
+
     let target = models_dir.join(&spec.rel_path);
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    if fs::metadata(&target).map(|m| m.len() == spec.size).unwrap_or(false) {
+    if fs::metadata(&target)
+        .map(|m| m.is_file() && m.len() == spec.size)
+        .unwrap_or(false)
+    {
         on_progress(spec.size, spec.size);
-        return Ok(target);
+        return find_model_status(models_dir, id);
     }
 
     let part = target.with_extension("part");
@@ -142,17 +200,8 @@ where
     } else {
         fs::File::create(&part)?
     };
-    let mut done = if resuming { existing } else { 0 };
-    let mut buf = [0u8; 65_536];
-    loop {
-        let n = resp.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        file.write_all(&buf[..n])?;
-        done += n as u64;
-        on_progress(done, spec.size);
-    }
+    let initial = if resuming { existing } else { 0 };
+    let done = copy_stream_with_progress(&mut resp, &mut file, initial, spec.size, &mut on_progress)?;
     file.flush()?;
     drop(file);
 
@@ -161,5 +210,76 @@ where
         bail!("SHA-256 mismatch for {}", spec.id);
     }
     fs::rename(&part, &target)?;
-    Ok(target)
+    if done < spec.size {
+        on_progress(spec.size, spec.size);
+    }
+    find_model_status(models_dir, id)
+}
+
+/// Resumable download with SHA-256 verification.
+pub fn download_model(models_dir: &Path, id: &str) -> Result<ModelStatus> {
+    download_model_with_progress(models_dir, id, |_, _| {})
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn already_installed_model_invokes_progress_and_returns_installed_status() {
+        let tmp = tempdir().unwrap();
+        let spec = catalog().into_iter().find(|m| m.id == "vad").unwrap();
+        let target = tmp.path().join(&spec.rel_path);
+        fs::write(&target, vec![0u8; spec.size as usize]).unwrap();
+
+        let mut events = Vec::new();
+        let status = download_model_with_progress(tmp.path(), "vad", |done, total| {
+            events.push((done, total));
+        })
+        .unwrap();
+
+        assert!(status.installed);
+        assert_eq!(status.id, "vad");
+        assert_eq!(events, vec![(spec.size, spec.size)]);
+
+        let via_wrapper = download_model(tmp.path(), "vad").unwrap();
+        assert!(via_wrapper.installed);
+    }
+
+    #[test]
+    fn stream_progress_throttles_to_step_and_reports_completion() {
+        let total = 600 * 1024_u64;
+        let payload = vec![42u8; total as usize];
+        let mut reader = Cursor::new(payload);
+        let mut writer = Vec::new();
+        let mut events = Vec::new();
+
+        let written = copy_stream_with_progress(&mut reader, &mut writer, 0, total, &mut |d, t| {
+            events.push((d, t));
+        })
+        .unwrap();
+
+        assert_eq!(written, total);
+        assert_eq!(writer.len(), total as usize);
+        // Should throttle ~600 KB into 256 KB, 512 KB, and final 600 KB (3 callbacks, not 10).
+        assert_eq!(
+            events,
+            vec![
+                (256 * 1024, total),
+                (512 * 1024, total),
+                (total, total),
+            ]
+        );
+    }
+
+    #[test]
+    fn download_model_rejects_unknown_id() {
+        let tmp = tempdir().unwrap();
+        let err = download_model(tmp.path(), "nonexistent-model").unwrap_err();
+        assert!(err.to_string().contains("Unknown model id"));
+    }
 }

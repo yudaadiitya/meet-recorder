@@ -19,3 +19,4 @@ meetrec-core = { path = "../../crates/meetrec-core" }
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = ["tray-icon", "protocol-asset"] }
+tauri-plugin-global-shortcut = "2"

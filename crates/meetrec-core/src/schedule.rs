@@ -418,7 +418,8 @@ mod tests {
             .with_ymd_and_hms(2026, 12, 18, 14, 30, 0)
             .unwrap()
             .with_timezone(&Utc);
-        let now = local_start - Duration::hours(2);
+        let utc_start = Utc.with_ymd_and_hms(2026, 12, 18, 12, 0, 0).unwrap();
+        let now = local_start.min(utc_start) - Duration::hours(2);
 
         let ics = concat!(
             "BEGIN:VCALENDAR\n",

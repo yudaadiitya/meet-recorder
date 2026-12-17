@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -14,6 +15,7 @@ use meetrec_core::audio::capture::{
 use meetrec_core::config_files::{
     read_secrets_text, read_vocabulary_text, write_secrets_text, write_vocabulary_text,
 };
+use meetrec_core::detector::{detect_running_meetings, DetectedMeetingApp};
 use meetrec_core::doctor::{check_system_health, SystemHealth};
 use meetrec_core::export::{build_export, to_html, to_markdown};
 use meetrec_core::history::{
@@ -21,7 +23,7 @@ use meetrec_core::history::{
 };
 use meetrec_core::llm::{probe_openai_compat, EngineConfig};
 use meetrec_core::mcp::mcp_client_snippet;
-use meetrec_core::models::{catalog, download_model, models_status, ModelStatus};
+use meetrec_core::models::{download_model_with_progress, models_status, ModelStatus};
 use meetrec_core::paths::default_state_dir;
 use meetrec_core::pipeline::{import_wav, process_session};
 use meetrec_core::redact::load_secret_words;
@@ -44,8 +46,9 @@ use meetrec_core::templates::{
 use meetrec_core::voices::{load_forgotten, suggest_speakers, VoiceSuggestion};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
-use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindowBuilder, Wry};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 #[derive(Default)]
 pub struct ActiveRecording {
@@ -54,6 +57,27 @@ pub struct ActiveRecording {
     started_at: Option<Instant>,
     recorder: Option<DualStreamRecorder>,
 }
+
+pub struct TrayControls {
+    toggle_item: MenuItem<Wry>,
+    tray: TrayIcon<Wry>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordingChangedPayload {
+    pub recording: bool,
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelDownloadProgressPayload {
+    pub model_id: String,
+    pub downloaded: u64,
+    pub total: u64,
+    pub percent: u8,
+}
+
+static TOGGLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Serialize)]
 pub struct RecordingStatusPayload {
@@ -144,12 +168,29 @@ fn find_session_dir(roots: &[PathBuf], meeting_id: &str) -> Result<PathBuf, Stri
     Err(format!("Session {meeting_id} not found"))
 }
 
-#[tauri::command]
-fn start_recording(
-    state: State<'_, Mutex<ActiveRecording>>,
+fn sync_tray_recording_ui(app: &AppHandle, recording: bool) {
+    if let Some(controls) = app.try_state::<TrayControls>() {
+        let label = if recording {
+            "Stop Recording"
+        } else {
+            "Start Recording"
+        };
+        let tooltip = if recording {
+            "MeetRecorder — Recording in progress"
+        } else {
+            "MeetRecorder — Local-first meeting assistant"
+        };
+        let _ = controls.toggle_item.set_text(label);
+        let _ = controls.tray.set_tooltip(Some(tooltip));
+    }
+}
+
+fn start_recording_inner(
+    app: &AppHandle,
     title: Option<String>,
     visibility: Option<String>,
 ) -> Result<String, String> {
+    let state = app.state::<Mutex<ActiveRecording>>();
     let mut active = state
         .lock()
         .map_err(|_| "Recorder state lock poisoned".to_string())?;
@@ -183,11 +224,21 @@ fn start_recording(
     active.session_id = Some(id.clone());
     active.started_at = Some(Instant::now());
     active.recorder = Some(recorder);
+    drop(active);
+
+    sync_tray_recording_ui(app, true);
+    let _ = app.emit(
+        "recording-changed",
+        RecordingChangedPayload {
+            recording: true,
+            session_id: Some(id.clone()),
+        },
+    );
     Ok(id)
 }
 
-#[tauri::command]
-fn stop_recording(state: State<'_, Mutex<ActiveRecording>>) -> Result<String, String> {
+fn stop_recording_inner(app: &AppHandle) -> Result<String, String> {
+    let state = app.state::<Mutex<ActiveRecording>>();
     let mut active = state
         .lock()
         .map_err(|_| "Recorder state lock poisoned".to_string())?;
@@ -205,9 +256,73 @@ fn stop_recording(state: State<'_, Mutex<ActiveRecording>>) -> Result<String, St
 
     let stop_res = recorder.stop();
     let finish_res = finish_session(&session_dir);
+    sync_tray_recording_ui(app, false);
     stop_res.map_err(|e| e.to_string())?;
     let meta = finish_res.map_err(|e| e.to_string())?;
-    Ok(if session_id.is_empty() { meta.id } else { session_id })
+    let resolved_id = if session_id.is_empty() {
+        meta.id
+    } else {
+        session_id
+    };
+    let _ = app.emit(
+        "recording-changed",
+        RecordingChangedPayload {
+            recording: false,
+            session_id: Some(resolved_id.clone()),
+        },
+    );
+    Ok(resolved_id)
+}
+
+fn toggle_recording_inner(app: &AppHandle) -> Result<String, String> {
+    if TOGGLE_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("Recording toggle already in progress".to_string());
+    }
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            TOGGLE_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
+    let _guard = ResetGuard;
+
+    let is_recording = app
+        .state::<Mutex<ActiveRecording>>()
+        .lock()
+        .map(|active| active.recorder.as_ref().is_some_and(|r| r.is_recording()))
+        .unwrap_or(false);
+    if is_recording {
+        stop_recording_inner(app)
+    } else {
+        start_recording_inner(app, None, None)
+    }
+}
+
+#[tauri::command]
+fn start_recording(
+    app: AppHandle,
+    title: Option<String>,
+    visibility: Option<String>,
+) -> Result<String, String> {
+    start_recording_inner(&app, title, visibility)
+}
+
+#[tauri::command]
+fn stop_recording(app: AppHandle) -> Result<String, String> {
+    stop_recording_inner(&app)
+}
+
+#[tauri::command]
+async fn detect_running_meetings_cmd() -> Result<Vec<DetectedMeetingApp>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let settings = load_settings(&state_dir());
+        detect_running_meetings(&settings.detect_apps)
+    })
+    .await
+    .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -403,20 +518,30 @@ async fn import_wav_cmd(
 }
 
 #[tauri::command]
-async fn download_model_cmd(model_id: String) -> Result<ModelStatus, String> {
+async fn download_model_cmd(app: AppHandle, model_id: String) -> Result<ModelStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = state_dir();
         let settings = load_settings(&dir);
         let models_dir = settings.resolved_models_dir(&dir);
-        let spec = catalog()
-            .into_iter()
-            .find(|m| m.id == model_id)
-            .ok_or_else(|| format!("Unknown model id: {model_id}"))?;
-        download_model(&spec, &models_dir, |_, _| {}).map_err(|e| e.to_string())?;
-        models_status(&models_dir)
-            .into_iter()
-            .find(|m| m.id == model_id)
-            .ok_or_else(|| format!("Model {model_id} status missing after download"))
+        download_model_with_progress(&models_dir, &model_id, |downloaded, total| {
+            let percent = if total == 0 {
+                0
+            } else {
+                ((downloaded as f64 / total as f64) * 100.0)
+                    .round()
+                    .clamp(0.0, 100.0) as u8
+            };
+            let _ = app.emit(
+                "model-download-progress",
+                ModelDownloadProgressPayload {
+                    model_id: model_id.clone(),
+                    downloaded,
+                    total,
+                    percent,
+                },
+            );
+        })
+        .map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -704,6 +829,7 @@ pub fn run() {
             start_recording,
             stop_recording,
             recording_status,
+            detect_running_meetings_cmd,
             summarize_meeting,
             transcribe_meeting,
             import_wav_cmd,
@@ -740,13 +866,23 @@ pub fn run() {
             list_upcoming_schedule,
         ])
         .setup(|app| {
+            let toggle_record =
+                MenuItem::with_id(app, "toggle_record", "Start Recording", true, None::<&str>)?;
             let show = MenuItem::with_id(app, "open", "Open MeetRecorder", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &quit])?;
-            let _tray = TrayIconBuilder::new()
+            let menu = Menu::with_items(app, &[&toggle_record, &show, &quit])?;
+            let tray = TrayIconBuilder::new()
                 .menu(&menu)
                 .tooltip("MeetRecorder — Local-first meeting assistant")
                 .on_menu_event(|app, event| match event.id.as_ref() {
+                    "toggle_record" => {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Err(err) = toggle_recording_inner(&app_handle) {
+                                eprintln!("Tray recording toggle failed: {err}");
+                            }
+                        });
+                    }
                     "open" => open_or_focus_main(app),
                     "quit" => {
                         if let Some(state) = app.try_state::<Mutex<ActiveRecording>>() {
@@ -774,6 +910,32 @@ pub fn run() {
                     }
                 })
                 .build(app)?;
+            app.manage(TrayControls {
+                toggle_item: toggle_record,
+                tray,
+            });
+
+            if let Err(err) = app
+                .handle()
+                .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+            {
+                eprintln!("Global shortcut plugin unavailable: {err}");
+            } else if let Err(err) = app.global_shortcut().on_shortcut(
+                "CommandOrControl+Shift+R",
+                |app, _shortcut, event| {
+                    if event.state == ShortcutState::Pressed {
+                        let app_handle = app.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            if let Err(err) = toggle_recording_inner(&app_handle) {
+                                eprintln!("Global shortcut recording toggle failed: {err}");
+                            }
+                        });
+                    }
+                },
+            ) {
+                eprintln!("Failed to register global shortcut CommandOrControl+Shift+R: {err}");
+            }
+
             Ok(())
         })
         // Destroy WebView on close while keeping the lightweight Rust tray process alive (~20 MB RAM).
@@ -792,6 +954,7 @@ pub fn invoke_handler_list() -> &'static [&'static str] {
         "start_recording",
         "stop_recording",
         "recording_status",
+        "detect_running_meetings_cmd",
         "summarize_meeting",
         "transcribe_meeting",
         "import_wav_cmd",

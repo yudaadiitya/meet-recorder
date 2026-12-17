@@ -731,6 +731,91 @@ html, body, #root {
   opacity: 0.72;
 }
 
+.detect-banner {
+  margin-bottom: 14px;
+  border-color: var(--accent);
+  background: linear-gradient(135deg, var(--glass-strong), var(--accent-soft));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.detect-banner-info {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.detect-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 0 4px rgba(5, 150, 105, 0.2);
+  flex-shrink: 0;
+}
+
+.detect-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px 0;
+}
+
+.model-row-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+
+.model-progress-wrap {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.progress-track {
+  flex: 1;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--cyan), var(--accent));
+  transition: width 150ms ease-out;
+}
+
+.progress-pct {
+  min-width: 38px;
+  text-align: right;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  font-variant-numeric: tabular-nums;
+}
+
+.hotkey-hint {
+  font-size: 11px;
+  color: var(--text-2);
+  text-align: center;
+}
+
 @media print {
   * {
     -webkit-print-color-adjust: exact !important;

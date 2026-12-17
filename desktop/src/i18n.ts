@@ -14,7 +14,12 @@ const EN = {
   "action.start_recording": "Start Recording",
   "action.stop": "Stop",
   "action.stop_recording": "Stop Recording",
+  "action.record_tooltip": "Start Recording (Cmd/Ctrl+Shift+R)",
+  "action.stop_tooltip": "Stop Recording (Cmd/Ctrl+Shift+R)",
+  "action.hotkey_hint": "Global shortcut: Cmd/Ctrl+Shift+R",
   "action.transcribing": "Transcribing…",
+  "detect.banner": "{app} detected — Start Recording?",
+  "detect.dismiss": "Dismiss",
   "action.import_wav": "Import WAV",
   "search.placeholder": "Search transcripts (FTS5)…",
   "search.no_matches": "No matches found.",
@@ -141,6 +146,7 @@ const EN = {
   "settings.installed": "Installed",
   "settings.not_downloaded": "Not downloaded",
   "settings.download": "Download",
+  "settings.downloading_pct": "Downloading {percent}%",
 
   // Privacy & Vocabulary
   "privacy.secrets_title": "Secret Words (secrets.txt)",
@@ -188,7 +194,12 @@ const ID: Record<I18nKey, string> = {
   "action.start_recording": "Mulai Rekam",
   "action.stop": "Berhenti",
   "action.stop_recording": "Hentikan Rekaman",
+  "action.record_tooltip": "Mulai Rekam (Cmd/Ctrl+Shift+R)",
+  "action.stop_tooltip": "Hentikan Rekaman (Cmd/Ctrl+Shift+R)",
+  "action.hotkey_hint": "Pintasan global: Cmd/Ctrl+Shift+R",
   "action.transcribing": "Mentranskrip…",
+  "detect.banner": "{app} terdeteksi — Mulai Rekam?",
+  "detect.dismiss": "Tutup",
   "action.import_wav": "Impor WAV",
   "search.placeholder": "Cari transkrip (FTS5)…",
   "search.no_matches": "Tidak ada hasil yang cocok.",
@@ -315,6 +326,7 @@ const ID: Record<I18nKey, string> = {
   "settings.installed": "Terpasang",
   "settings.not_downloaded": "Belum diunduh",
   "settings.download": "Unduh",
+  "settings.downloading_pct": "Mengunduh {percent}%",
 
   // Privacy & Vocabulary
   "privacy.secrets_title": "Kata Rahasia (secrets.txt)",

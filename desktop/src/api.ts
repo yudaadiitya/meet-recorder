@@ -163,6 +163,24 @@ export interface ModelStatus {
   path: string;
 }
 
+export interface DetectedMeetingApp {
+  app_id: string;
+  display_name: string;
+  process_name: string;
+}
+
+export interface RecordingChangedEvent {
+  recording: boolean;
+  session_id: string | null;
+}
+
+export interface ModelDownloadProgressEvent {
+  model_id: string;
+  downloaded: number;
+  total: number;
+  percent: number;
+}
+
 export interface CaptureCapabilities {
   os: string;
   backend_name: string;
@@ -250,7 +268,7 @@ export interface RoutineRunReport {
   errors: string[];
 }
 
-const isTauri = () =>
+export const isTauri = () =>
   typeof window !== "undefined" && (tauriIsTauri() || "__TAURI_INTERNALS__" in window);
 
 export const toAssetUrl = (filePath: string) =>
@@ -360,6 +378,10 @@ export const api = {
   },
   async stopRecording(): Promise<string> {
     return invoke("stop_recording");
+  },
+  async detectRunningMeetings(): Promise<DetectedMeetingApp[]> {
+    if (!isTauri()) return [];
+    return invoke("detect_running_meetings_cmd");
   },
   async recordingStatus(): Promise<RecordingStatus> {
     if (!isTauri()) {

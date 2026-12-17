@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { listen, UnlistenFn } from "@tauri-apps/api/event";
 import {
   BookOpen,
   Calendar,
@@ -37,12 +38,16 @@ import {
   AskResult,
   CalendarEvent,
   CaptureCapabilities,
+  DetectedMeetingApp,
   DraftResult,
+  isTauri,
   McpConfigPayload,
   MeetingAudioFiles,
   MeetingDetailPayload,
   MeetingRow,
+  ModelDownloadProgressEvent,
   ModelStatus,
+  RecordingChangedEvent,
   RecordingStatus,
   RoutineRule,
   SearchHit,
@@ -138,6 +143,9 @@ export default function App() {
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [probeMsg, setProbeMsg] = useState<string | null>(null);
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+  const [downloadProgress, setDownloadProgress] = useState<ModelDownloadProgressEvent | null>(null);
+  const [detectedApps, setDetectedApps] = useState<DetectedMeetingApp[]>([]);
+  const [dismissedApps, setDismissedApps] = useState<string[]>([]);
 
   // Templates, routines, schedule, privacy/vocab, MCP & onboarding state
   const [templates, setTemplates] = useState<SummaryTemplate[]>([]);
@@ -180,6 +188,10 @@ export default function App() {
   const [recBusy, setRecBusy] = useState(false);
   const [summarizing, setSummarizing] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const startingFromUiRef = useRef(false);
+  const stoppingFromUiRef = useRef(false);
+  const finalizeStoppedRef = useRef<(sessionId: string) => Promise<void>>(async () => {});
+  const noticeStartedRef = useRef<(sessionId: string) => void>(() => {});
 
   // Apply light/dark/system theme cleanly
   useEffect(() => {
@@ -253,6 +265,114 @@ export default function App() {
     }, 200);
     return () => clearInterval(timer);
   }, [recStatus.recording]);
+
+  // Listen to live Tauri events for recording state changes and model download progress
+  useEffect(() => {
+    if (!isTauri()) return;
+    let active = true;
+    const unlisteners: UnlistenFn[] = [];
+
+    const setup = async () => {
+      const unlistenRec = await listen<RecordingChangedEvent>("recording-changed", async (event) => {
+        if (!active) return;
+        const payload = event.payload;
+        if (payload.recording) {
+          try {
+            const status = await api.recordingStatus();
+            if (!active) return;
+            setRecStatus(
+              status.recording
+                ? status
+                : {
+                    recording: true,
+                    session_id: payload.session_id,
+                    elapsed_secs: 0,
+                    mic_level: 0,
+                    system_level: 0,
+                    system_audio_active: false,
+                    system_audio_note: null,
+                  }
+            );
+          } catch {
+            setRecStatus((prev) => ({
+              ...prev,
+              recording: true,
+              session_id: payload.session_id,
+            }));
+          }
+          if (!startingFromUiRef.current && payload.session_id) {
+            noticeStartedRef.current(payload.session_id);
+          }
+        } else {
+          setRecStatus({
+            recording: false,
+            session_id: null,
+            elapsed_secs: 0,
+            mic_level: 0,
+            system_level: 0,
+            system_audio_active: false,
+            system_audio_note: null,
+          });
+          if (!stoppingFromUiRef.current && payload.session_id) {
+            await finalizeStoppedRef.current(payload.session_id);
+          }
+        }
+      });
+      if (!active) {
+        unlistenRec();
+        return;
+      }
+      unlisteners.push(unlistenRec);
+
+      const unlistenDownload = await listen<ModelDownloadProgressEvent>(
+        "model-download-progress",
+        (event) => {
+          if (!active) return;
+          setDownloadProgress(event.payload);
+        }
+      );
+      if (!active) {
+        unlistenDownload();
+        return;
+      }
+      unlisteners.push(unlistenDownload);
+    };
+
+    void setup();
+    return () => {
+      active = false;
+      for (const unlisten of unlisteners) {
+        unlisten();
+      }
+    };
+  }, []);
+
+  // Poll for running meeting apps every 15s while not recording and detection is enabled
+  useEffect(() => {
+    if (!isTauri() || recStatus.recording || !settings || settings.detect_apps.length === 0) {
+      setDetectedApps([]);
+      return;
+    }
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const found = await api.detectRunningMeetings();
+        if (!cancelled) {
+          setDetectedApps(found);
+        }
+      } catch {
+        // ignore transient process scan errors
+      }
+    };
+    void poll();
+    const timer = setInterval(() => {
+      void poll();
+    }, 15_000);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [recStatus.recording, settings]);
 
   useEffect(() => {
     if (!searchQuery.trim()) {
@@ -360,9 +480,40 @@ export default function App() {
     return `${mm}:${ss}`;
   };
 
+  const finalizeStoppedRecording = async (sessionId: string) => {
+    const latestModels = await api.getModelsStatus();
+    setModels(latestModels);
+    const hasWhisper = latestModels.some((m) => m.group === "whisper" && m.installed);
+    if (hasWhisper) {
+      setTranscribing(true);
+      setNotice(`Stopped recording (${sessionId}). Transcribing…`);
+      try {
+        await api.transcribeMeeting(sessionId);
+        await refreshLibrary();
+        await openMeeting(sessionId);
+        setNotice(`Transcribed ${sessionId}`);
+      } catch (e) {
+        await refreshLibrary();
+        setNotice(`Recording saved (${sessionId}), transcription failed: ${String(e)}`);
+      } finally {
+        setTranscribing(false);
+      }
+    } else {
+      await refreshLibrary();
+      setNotice(`Recording saved (${sessionId}). Download a Whisper model in Settings to transcribe.`);
+    }
+  };
+
+  finalizeStoppedRef.current = finalizeStoppedRecording;
+  noticeStartedRef.current = (sessionId: string) => {
+    setNotice(`Recording started (${sessionId})`);
+    setTimeout(() => setNotice(null), 2500);
+  };
+
   const handleStartRecording = async (title?: string) => {
     if (recBusy || recStatus.recording || transcribing) return;
     setRecBusy(true);
+    startingFromUiRef.current = true;
     try {
       const sessionId = await api.startRecording(title, "tim");
       const status = await api.recordingStatus();
@@ -384,6 +535,7 @@ export default function App() {
     } catch (e) {
       setNotice(String(e));
     } finally {
+      startingFromUiRef.current = false;
       setRecBusy(false);
     }
   };
@@ -395,6 +547,7 @@ export default function App() {
       return;
     }
     setRecBusy(true);
+    stoppingFromUiRef.current = true;
     try {
       const sessionId = await api.stopRecording();
       setRecStatus({
@@ -406,28 +559,11 @@ export default function App() {
         system_audio_active: false,
         system_audio_note: null,
       });
-      const hasWhisper = models.some((m) => m.group === "whisper" && m.installed);
-      if (hasWhisper) {
-        setTranscribing(true);
-        setNotice(`Stopped recording (${sessionId}). Transcribing…`);
-        try {
-          await api.transcribeMeeting(sessionId);
-          await refreshLibrary();
-          await openMeeting(sessionId);
-          setNotice(`Transcribed ${sessionId}`);
-        } catch (e) {
-          await refreshLibrary();
-          setNotice(`Recording saved (${sessionId}), transcription failed: ${String(e)}`);
-        } finally {
-          setTranscribing(false);
-        }
-      } else {
-        await refreshLibrary();
-        setNotice(`Recording saved (${sessionId}). Download a Whisper model in Settings to transcribe.`);
-      }
+      await finalizeStoppedRecording(sessionId);
     } catch (e) {
       setNotice(String(e));
     } finally {
+      stoppingFromUiRef.current = false;
       setRecBusy(false);
     }
   };
@@ -550,6 +686,7 @@ export default function App() {
   const handleDownloadModel = async (modelId: string) => {
     if (downloadingModelId) return;
     setDownloadingModelId(modelId);
+    setDownloadProgress({ model_id: modelId, downloaded: 0, total: 0, percent: 0 });
     try {
       const updated = await api.downloadModel(modelId);
       setModels(await api.getModelsStatus());
@@ -560,8 +697,14 @@ export default function App() {
       setNotice(`Download failed: ${String(e)}`);
     } finally {
       setDownloadingModelId(null);
+      setDownloadProgress(null);
     }
   };
+
+  const activeDetectedApp = useMemo(
+    () => detectedApps.find((a) => !dismissedApps.includes(a.display_name)) ?? null,
+    [detectedApps, dismissedApps]
+  );
 
   const handleImportWav = async () => {
     const path = importPath.trim();
@@ -874,6 +1017,7 @@ export default function App() {
                 borderColor: recStatus.recording ? "var(--danger)" : undefined,
                 color: recStatus.recording ? "var(--danger)" : undefined,
               }}
+              title={recStatus.recording ? tr("action.stop_tooltip") : tr("action.record_tooltip")}
               disabled={recBusy || transcribing}
               onClick={() => void handleToggleRecording()}
             >
@@ -978,6 +1122,36 @@ export default function App() {
       {/* Main Content */}
       <main className="glass-panel">
         <div className="main-scroll">
+          {!recStatus.recording && activeDetectedApp && (
+            <div className="glass-card detect-banner no-print">
+              <div className="detect-banner-info">
+                <span className="detect-dot" aria-hidden="true" />
+                <span>{tr("detect.banner", { app: activeDetectedApp.display_name })}</span>
+              </div>
+              <div className="detect-banner-actions">
+                <button
+                  className="btn btn-primary"
+                  disabled={recBusy || transcribing}
+                  onClick={() => void handleStartRecording(activeDetectedApp.display_name)}
+                >
+                  <Mic size={13} /> {tr("action.record")}
+                </button>
+                <button
+                  className="btn"
+                  onClick={() =>
+                    setDismissedApps((prev) =>
+                      prev.includes(activeDetectedApp.display_name)
+                        ? prev
+                        : [...prev, activeDetectedApp.display_name]
+                    )
+                  }
+                >
+                  <X size={13} /> {tr("detect.dismiss")}
+                </button>
+              </div>
+            </div>
+          )}
+
           {notice && (
             <div className="glass-card no-print" style={{ marginBottom: 14, borderColor: "var(--ok)", fontSize: 12.5 }}>
               {notice}
@@ -1035,6 +1209,7 @@ export default function App() {
                       borderColor: recStatus.recording ? "var(--danger)" : undefined,
                       color: recStatus.recording ? "var(--danger)" : undefined,
                     }}
+                    title={recStatus.recording ? tr("action.stop_tooltip") : tr("action.record_tooltip")}
                     disabled={recBusy || transcribing}
                     onClick={() => void handleToggleRecording()}
                   >
@@ -1060,6 +1235,7 @@ export default function App() {
                     {tr("home.find_commitments")}
                   </button>
                 </div>
+                <div className="hotkey-hint">{tr("action.hotkey_hint")}</div>
               </div>
 
               {settings &&
@@ -2032,28 +2208,46 @@ export default function App() {
                     Platform: <strong>{platform.os}</strong> · Audio backend: <strong>{platform.backend_name}</strong>
                   </div>
                 )}
-                {models.map((m) => (
-                  <div
-                    key={m.id}
-                    style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12.5 }}
-                  >
-                    <span>{m.name}</span>
-                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span className="pill">{m.installed ? tr("settings.installed") : tr("settings.not_downloaded")}</span>
-                      {!m.installed && (
-                        <button
-                          className="btn"
-                          style={{ padding: "4px 10px", fontSize: 12 }}
-                          disabled={downloadingModelId !== null}
-                          onClick={() => void handleDownloadModel(m.id)}
-                        >
-                          <Download size={12} />{" "}
-                          {downloadingModelId === m.id ? tr("onboarding.downloading") : tr("settings.download")}
-                        </button>
+                {models.map((m) => {
+                  const isDownloading = downloadingModelId === m.id;
+                  const pct =
+                    isDownloading && downloadProgress?.model_id === m.id
+                      ? Math.min(100, Math.max(0, Math.round(downloadProgress.percent)))
+                      : 0;
+                  return (
+                    <div key={m.id} className="model-row">
+                      <div className="model-row-top">
+                        <span>{m.name}</span>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <span className="pill">
+                            {m.installed ? tr("settings.installed") : tr("settings.not_downloaded")}
+                          </span>
+                          {!m.installed && (
+                            <button
+                              className="btn"
+                              style={{ padding: "4px 10px", fontSize: 12 }}
+                              disabled={downloadingModelId !== null}
+                              onClick={() => void handleDownloadModel(m.id)}
+                            >
+                              <Download size={12} />{" "}
+                              {isDownloading
+                                ? tr("settings.downloading_pct", { percent: pct })
+                                : tr("settings.download")}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      {isDownloading && (
+                        <div className="model-progress-wrap">
+                          <div className="progress-track">
+                            <div className="progress-fill" style={{ width: `${pct}%` }} />
+                          </div>
+                          <span className="progress-pct">{pct}%</span>
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
                 </>
               )}
