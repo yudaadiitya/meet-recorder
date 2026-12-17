@@ -16,7 +16,10 @@ if [ "${KIT:-0}" = "1" ]; then strip -S "$APP/Contents/MacOS/MeetRecorder"; fi
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 # A kit gets a neutral bundle id (the development build keeps its own, so macOS keeps its permissions).
 # EDITION=personal: the shared build (no Hermes, no routine docs).
-if [ -n "${EDITION:-}" ]; then /usr/libexec/PlistBuddy -c "Add :MeetRecorderEdition string $EDITION" "$APP/Contents/Info.plist"; fi
+if [ -n "${EDITION:-}" ]; then
+  /usr/libexec/PlistBuddy -c "Delete :MeetRecorderEdition" "$APP/Contents/Info.plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :MeetRecorderEdition string $EDITION" "$APP/Contents/Info.plist"
+fi
 if [ -n "${BUNDLE_ID:-}" ]; then /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$APP/Contents/Info.plist"; fi
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 # UI translations: Indonesian source, English from Resources/Localization/en.json.
