@@ -1,0 +1,934 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Check,
+  Copy,
+  Download,
+  EyeOff,
+  FileText,
+  Lightbulb,
+  Mic,
+  Monitor,
+  Moon,
+  RefreshCw,
+  Search,
+  Send,
+  Settings as SettingsIcon,
+  Sparkles,
+  Square,
+  Sun,
+} from "lucide-react";
+import {
+  ActionItemRow,
+  api,
+  AskResult,
+  CaptureCapabilities,
+  DraftResult,
+  MeetingDetailPayload,
+  MeetingRow,
+  ModelStatus,
+  RecordingStatus,
+  SearchHit,
+  Settings,
+} from "./api";
+import { AiOrb, OrbState } from "./components/AiOrb";
+
+type ViewTab = "home" | "attention" | "meeting" | "settings";
+type ThemeMode = "system" | "light" | "dark";
+
+export default function App() {
+  const [tab, setTab] = useState<ViewTab>("home");
+  const [theme, setTheme] = useState<ThemeMode>(
+    () => (localStorage.getItem("meetrec-theme") as ThemeMode) || "system"
+  );
+  const [meetings, setMeetings] = useState<MeetingRow[]>([]);
+  const [attention, setAttention] = useState<ActionItemRow[]>([]);
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<MeetingDetailPayload | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchHits, setSearchHits] = useState<SearchHit[]>([]);
+
+  // Ask AI state
+  const [question, setQuestion] = useState("");
+  const [asking, setAsking] = useState(false);
+  const [askResult, setAskResult] = useState<AskResult | null>(null);
+
+  // Attention & Follow-up draft state
+  const [levelTab, setLevelTab] = useState<"high" | "medium" | "low">("high");
+  const [draftTarget, setDraftTarget] = useState<ActionItemRow | null>(null);
+  const [draft, setDraft] = useState<DraftResult | null>(null);
+  const [drafting, setDrafting] = useState(false);
+
+  // Detail chapter filter / jump
+  const [activeLineId, setActiveLineId] = useState<number | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  // Settings state
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [models, setModels] = useState<ModelStatus[]>([]);
+  const [platform, setPlatform] = useState<CaptureCapabilities | null>(null);
+  const [probeMsg, setProbeMsg] = useState<string | null>(null);
+  const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+
+  // Recording & processing state
+  const [recStatus, setRecStatus] = useState<RecordingStatus>({
+    recording: false,
+    session_id: null,
+    elapsed_secs: 0,
+  });
+  const [recBusy, setRecBusy] = useState(false);
+  const [summarizing, setSummarizing] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+
+  // Apply light/dark/system theme cleanly
+  useEffect(() => {
+    localStorage.setItem("meetrec-theme", theme);
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const resolved = theme === "system" ? (mq.matches ? "dark" : "light") : theme;
+      document.documentElement.setAttribute("data-theme", resolved);
+    };
+    apply();
+    mq.addEventListener("change", apply);
+    return () => mq.removeEventListener("change", apply);
+  }, [theme]);
+
+  const refreshLibrary = async () => {
+    const [m, a, s, mods, plat, rec] = await Promise.all([
+      api.listMeetings(),
+      api.listAttention(),
+      api.getSettings(),
+      api.getModelsStatus(),
+      api.getPlatformInfo(),
+      api.recordingStatus(),
+    ]);
+    setMeetings(m);
+    setAttention(a);
+    setSettings(s);
+    setModels(mods);
+    setPlatform(plat);
+    setRecStatus(rec);
+  };
+
+  useEffect(() => {
+    void refreshLibrary();
+  }, []);
+
+  useEffect(() => {
+    if (!recStatus.recording) return;
+    const timer = setInterval(async () => {
+      try {
+        setRecStatus(await api.recordingStatus());
+      } catch {
+        // ignore transient poll errors
+      }
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [recStatus.recording]);
+
+  useEffect(() => {
+    if (!searchQuery.trim()) {
+      setSearchHits([]);
+      return;
+    }
+    const handle = setTimeout(async () => {
+      try {
+        setSearchHits(await api.searchLibrary(searchQuery));
+      } catch {
+        setSearchHits([]);
+      }
+    }, 180);
+    return () => clearTimeout(handle);
+  }, [searchQuery]);
+
+  const openMeeting = async (id: string, jumpToSeconds?: number) => {
+    setSelectedId(id);
+    setTab("meeting");
+    try {
+      const d = await api.getMeetingDetail(id);
+      setDetail(d);
+      if (jumpToSeconds !== undefined) {
+        const hit = d.lines.find((l) => l.start >= jumpToSeconds) ?? d.lines[0];
+        setActiveLineId(hit?.id ?? null);
+      } else {
+        setActiveLineId(null);
+      }
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+
+  const handleAsk = async (qOverride?: string) => {
+    const q = (qOverride ?? question).trim();
+    if (!q) return;
+    setAsking(true);
+    setAskResult(null);
+    try {
+      setAskResult(await api.askAi(q));
+    } catch (e) {
+      setAskResult({ ok: false, status: "failed", answer: "", sources: [], error: String(e) });
+    } finally {
+      setAsking(false);
+    }
+  };
+
+  const handleDraft = async (item: ActionItemRow, rewrite = false) => {
+    setDraftTarget(item);
+    setDrafting(true);
+    try {
+      const res = await api.draftFollowup(item.meeting_id, item.id, rewrite ? draft?.message : undefined);
+      setDraft(res);
+    } catch (e) {
+      setDraft({ ok: false, status: "failed", message: "", error: String(e) });
+    } finally {
+      setDrafting(false);
+    }
+  };
+
+  const handleToggleDone = async (item: ActionItemRow) => {
+    await api.toggleActionDone(item.meeting_id, item.id, !item.done);
+    setAttention(await api.listAttention());
+    if (detail && detail.row.id === item.meeting_id) {
+      setDetail(await api.getMeetingDetail(item.meeting_id));
+    }
+  };
+
+  const handleExport = async (fmt: "md" | "html") => {
+    if (!detail) return;
+    const text = await api.exportMeeting(detail.row.id, fmt);
+    await navigator.clipboard.writeText(text);
+    setNotice(`Copied ${fmt.toUpperCase()} export to clipboard`);
+    setTimeout(() => setNotice(null), 2600);
+  };
+
+  const formatDuration = (secs: number) => {
+    const mm = String(Math.floor(secs / 60)).padStart(2, "0");
+    const ss = String(secs % 60).padStart(2, "0");
+    return `${mm}:${ss}`;
+  };
+
+  const handleToggleRecording = async () => {
+    if (recBusy) return;
+    setRecBusy(true);
+    try {
+      if (recStatus.recording) {
+        const sessionId = await api.stopRecording();
+        setRecStatus({ recording: false, session_id: null, elapsed_secs: 0 });
+        const hasWhisper = models.some((m) => m.group === "whisper" && m.installed);
+        if (hasWhisper) {
+          setTranscribing(true);
+          setNotice(`Stopped recording (${sessionId}). Transcribing…`);
+          try {
+            await api.transcribeMeeting(sessionId);
+            await refreshLibrary();
+            await openMeeting(sessionId);
+            setNotice(`Transcribed ${sessionId}`);
+          } catch (e) {
+            await refreshLibrary();
+            setNotice(`Recording saved (${sessionId}), transcription failed: ${String(e)}`);
+          } finally {
+            setTranscribing(false);
+          }
+        } else {
+          await refreshLibrary();
+          setNotice(`Recording saved (${sessionId}). Download a Whisper model in Settings to transcribe.`);
+        }
+      } else {
+        const sessionId = await api.startRecording();
+        setRecStatus({ recording: true, session_id: sessionId, elapsed_secs: 0 });
+        setNotice(`Recording started (${sessionId})`);
+        setTimeout(() => setNotice(null), 2500);
+      }
+    } catch (e) {
+      setNotice(String(e));
+    } finally {
+      setRecBusy(false);
+    }
+  };
+
+  const handleSummarize = async () => {
+    if (!detail || summarizing) return;
+    setSummarizing(true);
+    try {
+      const res = await api.summarizeMeeting(detail.row.id);
+      if (res.status === "ok") {
+        setDetail(await api.getMeetingDetail(detail.row.id));
+        await refreshLibrary();
+        setNotice("Summary updated");
+        setTimeout(() => setNotice(null), 2500);
+      } else {
+        setNotice(res.error ?? `Summary status: ${res.status}`);
+      }
+    } catch (e) {
+      setNotice(String(e));
+    } finally {
+      setSummarizing(false);
+    }
+  };
+
+  const handleDownloadModel = async (modelId: string) => {
+    if (downloadingModelId) return;
+    setDownloadingModelId(modelId);
+    try {
+      const updated = await api.downloadModel(modelId);
+      setModels(await api.getModelsStatus());
+      setNotice(`Downloaded ${updated.name}`);
+      setTimeout(() => setNotice(null), 3000);
+    } catch (e) {
+      setNotice(`Download failed: ${String(e)}`);
+    } finally {
+      setDownloadingModelId(null);
+    }
+  };
+
+  const groupedMeetings = useMemo(() => {
+    const today = new Date().toISOString().slice(0, 10);
+    const yesterday = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
+    const groups: { label: string; items: MeetingRow[] }[] = [
+      { label: "Today", items: [] },
+      { label: "Yesterday", items: [] },
+      { label: "Earlier", items: [] },
+    ];
+    for (const m of meetings) {
+      const d = m.date.slice(0, 10);
+      if (d === today) groups[0].items.push(m);
+      else if (d === yesterday) groups[1].items.push(m);
+      else groups[2].items.push(m);
+    }
+    return groups.filter((g) => g.items.length > 0);
+  }, [meetings]);
+
+  const attentionByLevel = useMemo(
+    () => attention.filter((a) => a.level === levelTab),
+    [attention, levelTab]
+  );
+
+  const orbState: OrbState = recStatus.recording
+    ? "listening"
+    : asking || drafting || summarizing || transcribing
+      ? "thinking"
+      : "idle";
+
+  return (
+    <div className="shell">
+      {/* Sidebar */}
+      <aside className="glass-panel">
+        <div className="sidebar-top">
+          <div className="brand">
+            <div className="brand-dots">
+              <span /><span /><span /><span />
+            </div>
+            MeetRecorder
+          </div>
+          <div className="theme-pills" role="group" aria-label="Theme">
+            {(["system", "light", "dark"] as ThemeMode[]).map((m) => (
+              <button
+                key={m}
+                className={theme === m ? "active" : ""}
+                onClick={() => setTheme(m)}
+                title={`Theme: ${m}`}
+              >
+                {m === "system" ? <Monitor size={13} /> : m === "light" ? <Sun size={13} /> : <Moon size={13} />}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="sidebar-body">
+          <nav className="icon-rail">
+            <button className={`rail-btn ${tab === "home" ? "active" : ""}`} onClick={() => setTab("home")} title="Home & Ask AI">
+              <Sparkles size={17} />
+            </button>
+            <button className={`rail-btn ${tab === "attention" ? "active" : ""}`} onClick={() => setTab("attention")} title="Needs Attention">
+              <Lightbulb size={17} />
+              {attention.length > 0 && <span className="rail-badge">{attention.length}</span>}
+            </button>
+            <button
+              className={`rail-btn ${tab === "meeting" ? "active" : ""}`}
+              onClick={() => {
+                if (selectedId) setTab("meeting");
+                else if (meetings[0]) void openMeeting(meetings[0].id);
+              }}
+              title="Meeting Detail"
+            >
+              <FileText size={17} />
+            </button>
+            <div style={{ flex: 1 }} />
+            <button className={`rail-btn ${tab === "settings" ? "active" : ""}`} onClick={() => setTab("settings")} title="Settings">
+              <SettingsIcon size={17} />
+            </button>
+          </nav>
+
+          <div className="history-col">
+            <button
+              className={`btn ${recStatus.recording ? "" : "btn-primary"}`}
+              style={{
+                justifyContent: "center",
+                borderColor: recStatus.recording ? "var(--danger)" : undefined,
+                color: recStatus.recording ? "var(--danger)" : undefined,
+              }}
+              disabled={recBusy || transcribing}
+              onClick={() => void handleToggleRecording()}
+            >
+              {recStatus.recording ? (
+                <>
+                  <Square size={13} /> Stop · {formatDuration(recStatus.elapsed_secs)}
+                </>
+              ) : transcribing ? (
+                "Transcribing…"
+              ) : (
+                <>
+                  <Mic size={13} /> Record
+                </>
+              )}
+            </button>
+
+            <div className="search-box">
+              <Search size={13} color="var(--text-2)" />
+              <input
+                placeholder="Search transcripts (FTS5)…"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+              />
+            </div>
+
+            <div className="history-list">
+              {searchQuery.trim() ? (
+                searchHits.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-2)", padding: 8 }}>No matches found.</div>
+                ) : (
+                  searchHits.map((h, i) => (
+                    <button key={i} className="meeting-row" onClick={() => void openMeeting(h.meeting_id)}>
+                      <span className="meeting-row-title">{h.title}</span>
+                      <span className="meeting-row-meta">
+                        [{h.where}] {h.text.slice(0, 64)}
+                      </span>
+                    </button>
+                  ))
+                )
+              ) : groupedMeetings.length === 0 ? (
+                <div style={{ fontSize: 12, color: "var(--text-2)", padding: 8 }}>
+                  No recorded meetings yet.
+                </div>
+              ) : (
+                groupedMeetings.map((g) => (
+                  <div key={g.label}>
+                    <div className="group-label">{g.label}</div>
+                    {g.items.map((m) => (
+                      <button
+                        key={m.id}
+                        className={`meeting-row ${tab === "meeting" && selectedId === m.id ? "active" : ""}`}
+                        onClick={() => void openMeeting(m.id)}
+                      >
+                        <span className="meeting-row-title">{m.title}</span>
+                        <span className="meeting-row-meta">
+                          {m.date.slice(11, 16)} · {m.duration_min ?? "-"}m · {m.app}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="glass-panel">
+        <div className="main-scroll">
+          {notice && (
+            <div className="glass-card" style={{ marginBottom: 14, borderColor: "var(--ok)", fontSize: 12.5 }}>
+              {notice}
+            </div>
+          )}
+
+          {tab === "home" && (
+            <div style={{ maxWidth: 740, margin: "0 auto", display: "flex", flexDirection: "column", gap: 20 }}>
+              <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, paddingTop: 12 }}>
+                <AiOrb state={orbState} size={82} />
+                <h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>
+                  Welcome back{settings?.user_name ? `, ${settings.user_name}` : ""}
+                </h1>
+                <p style={{ margin: 0, fontSize: 13.5, color: "var(--text-2)" }}>
+                  {meetings.length} recorded meetings · {attention.length} open action items ·{" "}
+                  {platform ? `${platform.backend_name} (${platform.os})` : "Pure Rust core"}
+                </p>
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, justifyContent: "center" }}>
+                  <button
+                    className={`btn ${recStatus.recording ? "" : "btn-primary"}`}
+                    style={{
+                      borderColor: recStatus.recording ? "var(--danger)" : undefined,
+                      color: recStatus.recording ? "var(--danger)" : undefined,
+                    }}
+                    disabled={recBusy || transcribing}
+                    onClick={() => void handleToggleRecording()}
+                  >
+                    {recStatus.recording ? (
+                      <>
+                        <Square size={14} /> Stop Recording ({formatDuration(recStatus.elapsed_secs)})
+                      </>
+                    ) : transcribing ? (
+                      "Transcribing…"
+                    ) : (
+                      <>
+                        <Mic size={14} /> Start Recording
+                      </>
+                    )}
+                  </button>
+                  <button className="btn" onClick={() => setTab("attention")}>
+                    <Lightbulb size={14} /> Needs my attention ({attention.length})
+                  </button>
+                  <button className="btn" onClick={() => void handleAsk("Summarize key decisions from this week")}>
+                    Summarize this week
+                  </button>
+                  <button className="btn" onClick={() => void handleAsk("What open commitments do I have?")}>
+                    Find my commitments
+                  </button>
+                </div>
+              </div>
+
+              <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <textarea
+                  rows={2}
+                  className="input-field"
+                  placeholder="Ask anything about your meetings (powered by FTS5 + your chosen AI engine)…"
+                  value={question}
+                  onChange={(e) => setQuestion(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleAsk();
+                    }
+                  }}
+                />
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ fontSize: 11.5, color: "var(--text-2)" }}>
+                    Engine: <strong>{settings?.summary_engine}</strong> ({settings?.openai_model}) · off-record lines never sent
+                  </span>
+                  <button className="btn btn-primary" disabled={asking} onClick={() => void handleAsk()}>
+                    <Send size={13} /> {asking ? "Thinking…" : "Ask"}
+                  </button>
+                </div>
+                {askResult && (
+                  <div style={{ borderTop: "1px solid var(--glass-border)", paddingTop: 10, fontSize: 13.5, lineHeight: 1.55 }}>
+                    {askResult.ok ? (
+                      <>
+                        <p style={{ margin: "0 0 8px" }}>{askResult.answer}</p>
+                        {askResult.sources.length > 0 && (
+                          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                            {askResult.sources.map((s) => (
+                              <button key={s.meeting_id} className="btn" onClick={() => void openMeeting(s.meeting_id)}>
+                                <FileText size={12} /> {s.note || s.meeting_id}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </>
+                    ) : (
+                      <span style={{ color: "var(--danger)" }}>{askResult.error}</span>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === "attention" && (
+            <div style={{ display: "grid", gridTemplateColumns: draftTarget ? "1fr 340px" : "1fr", gap: 16 }}>
+              <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                  <AiOrb state={drafting ? "thinking" : "idle"} size={38} />
+                  <div>
+                    <h2 style={{ margin: 0, fontSize: 20 }}>Needs Attention</h2>
+                    <span style={{ fontSize: 12.5, color: "var(--text-2)" }}>
+                      Open action items triaged across recent meetings
+                    </span>
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {(["high", "medium", "low"] as const).map((lvl) => (
+                    <button
+                      key={lvl}
+                      className={`btn ${levelTab === lvl ? "btn-primary" : ""}`}
+                      onClick={() => setLevelTab(lvl)}
+                    >
+                      {lvl.toUpperCase()} ({attention.filter((a) => a.level === lvl).length})
+                    </button>
+                  ))}
+                </div>
+                {attentionByLevel.length === 0 ? (
+                  <div className="glass-card" style={{ color: "var(--text-2)", fontSize: 13 }}>
+                    No {levelTab}-priority open items.
+                  </div>
+                ) : (
+                  attentionByLevel.map((item) => (
+                    <div key={`${item.meeting_id}-${item.id}`} className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                        <strong>{item.title}</strong>
+                        <span className={`pill pill-${item.level}`}>{item.level}</span>
+                      </div>
+                      <div style={{ fontSize: 12, color: "var(--text-2)" }}>
+                        {item.owner ?? "Unassigned"} · {item.meeting} ({item.date}) {item.due ? `· due ${item.due}` : ""}
+                      </div>
+                      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                        <button className="btn btn-primary" onClick={() => void handleDraft(item)}>
+                          Draft follow-up
+                        </button>
+                        <button className="btn" onClick={() => void handleToggleDone(item)}>
+                          <Check size={13} /> Mark done
+                        </button>
+                        <button className="btn" onClick={() => void openMeeting(item.meeting_id)}>
+                          Open meeting
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+
+              {draftTarget && (
+                <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10, height: "fit-content" }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                    <strong>Follow-up Draft</strong>
+                    <button className="btn" onClick={() => { setDraftTarget(null); setDraft(null); }}>Close</button>
+                  </div>
+                  <span style={{ fontSize: 12, color: "var(--text-2)" }}>
+                    For: {draftTarget.owner ?? "Teammate"} · {draftTarget.title}
+                  </span>
+                  <textarea
+                    rows={5}
+                    className="input-field"
+                    value={drafting ? "Drafting message…" : draft?.ok ? draft.message : draft?.error ?? ""}
+                    readOnly
+                  />
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      className="btn btn-primary"
+                      disabled={!draft?.ok}
+                      onClick={async () => {
+                        if (draft?.message) {
+                          await navigator.clipboard.writeText(draft.message);
+                          setNotice("Follow-up draft copied (never sent automatically)");
+                          setTimeout(() => setNotice(null), 2500);
+                        }
+                      }}
+                    >
+                      <Copy size={13} /> Copy
+                    </button>
+                    <button className="btn" disabled={drafting} onClick={() => void handleDraft(draftTarget, true)}>
+                      <RefreshCw size={13} /> Rewrite
+                    </button>
+                  </div>
+                  <span style={{ fontSize: 11, color: "var(--text-2)" }}>
+                    Messages are never sent automatically — copy and review before sending.
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          {tab === "meeting" && detail && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+                <div>
+                  <h2 style={{ margin: 0, fontSize: 22 }}>{detail.row.title}</h2>
+                  <span style={{ fontSize: 12.5, color: "var(--text-2)" }}>
+                    {detail.row.date} · {detail.row.duration_min ?? "-"} min · {detail.row.app}
+                    {detail.attendees.length > 0 ? ` · Attendees: ${detail.attendees.join(", ")}` : ""}
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    className="btn btn-primary"
+                    disabled={summarizing}
+                    onClick={() => void handleSummarize()}
+                  >
+                    <Sparkles size={13} />{" "}
+                    {summarizing
+                      ? "Summarizing…"
+                      : detail.summary?.status === "ok"
+                        ? "Re-summarize"
+                        : "Summarize"}
+                  </button>
+                  <button className="btn" onClick={() => void handleExport("md")}>
+                    <Download size={13} /> Copy MD
+                  </button>
+                  <button className="btn" onClick={() => void handleExport("html")}>
+                    Copy HTML
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid-2">
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  {detail.chapters.length > 0 && (
+                    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                      <strong>Chapters</strong>
+                      {detail.chapters.map((ch) => (
+                        <button
+                          key={ch.index}
+                          className="meeting-row"
+                          style={{ borderColor: "var(--glass-border)" }}
+                          onClick={() => {
+                            const parts = ch.start.split(":").map(Number);
+                            const secs =
+                              parts.length === 3
+                                ? parts[0] * 3600 + parts[1] * 60 + parts[2]
+                                : parts.length === 2
+                                  ? parts[0] * 60 + parts[1]
+                                  : 0;
+                            const hit = detail.lines.find((l) => l.start >= secs) ?? detail.lines[0];
+                            setActiveLineId(hit?.id ?? null);
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", width: "100%" }}>
+                            <span style={{ fontWeight: 600, fontSize: 13 }}>{ch.title}</span>
+                            <span className="pill">{ch.start}–{ch.end}</span>
+                          </div>
+                          {ch.summary && <span className="meeting-row-meta">{ch.summary}</span>}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+
+                  {detail.summary?.status === "ok" && (
+                    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                      <strong>Summary</strong>
+                      <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.5 }}>
+                        {detail.summary.summary.map((p, i) => <li key={i}>{p}</li>)}
+                      </ul>
+                      {detail.summary.decisions.length > 0 && (
+                        <>
+                          <strong>Decisions</strong>
+                          <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
+                            {detail.summary.decisions.map((d, i) => <li key={i}>{d}</li>)}
+                          </ul>
+                        </>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <strong>Transcript ({detail.lines.length} segments)</strong>
+                  {detail.voice_suggestions.length > 0 && (
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {detail.voice_suggestions.map((s) => (
+                        <button
+                          key={s.labels.join("+")}
+                          className="btn"
+                          onClick={async () => {
+                            for (const lbl of s.labels) {
+                              await api.renameSpeaker(detail.row.id, lbl, s.name);
+                            }
+                            setDetail(await api.getMeetingDetail(detail.row.id));
+                          }}
+                        >
+                          {s.labels.join(" + ")} → {s.name}? ✓
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 520, overflowY: "auto" }}>
+                    {detail.lines.map((l) => (
+                      <div
+                        key={l.id}
+                        style={{
+                          padding: "8px 10px",
+                          borderRadius: 10,
+                          background: activeLineId === l.id ? "var(--accent-soft)" : "transparent",
+                          opacity: l.off_record ? 0.5 : 1,
+                        }}
+                      >
+                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 2 }}>
+                          <span>
+                            <strong style={{ color: "var(--cyan)" }}>{l.speaker}</strong>{" "}
+                            <span style={{ color: "var(--text-2)" }}>{l.at}</span>
+                          </span>
+                          <button
+                            className="btn"
+                            style={{ padding: "2px 6px", fontSize: 11 }}
+                            onClick={async () => {
+                              await api.toggleOffRecord(detail.row.id, l.start, l.end, l.text, !l.off_record);
+                              setDetail(await api.getMeetingDetail(detail.row.id));
+                            }}
+                          >
+                            <EyeOff size={11} /> {l.off_record ? "Restore" : "Off record"}
+                          </button>
+                        </div>
+                        <div style={{ fontSize: 13, lineHeight: 1.45 }}>{l.text}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {tab === "settings" && settings && (
+            <div style={{ maxWidth: 680, display: "flex", flexDirection: "column", gap: 14 }}>
+              <h2 style={{ margin: 0, fontSize: 20 }}>Settings</h2>
+
+              <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <strong>AI Summary Engine</strong>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {[
+                    ["openai_compat", "OpenAI / Ollama"],
+                    ["api", "Anthropic API"],
+                    ["claude", "Claude CLI"],
+                    ["codex", "Codex CLI"],
+                  ].map(([id, label]) => (
+                    <button
+                      key={id}
+                      className={`btn ${settings.summary_engine === id ? "btn-primary" : ""}`}
+                      onClick={() => setSettings({ ...settings, summary_engine: id })}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {settings.summary_engine === "openai_compat" && (
+                  <>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                      {[
+                        ["Ollama (Local)", "http://localhost:11434/v1", "llama3.1"],
+                        ["LM Studio", "http://localhost:1234/v1", "local-model"],
+                        ["OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"],
+                        ["OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4"],
+                      ].map(([name, url, model]) => (
+                        <button
+                          key={name}
+                          className="btn"
+                          onClick={() => setSettings({ ...settings, openai_base_url: url, openai_model: model })}
+                        >
+                          {name}
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      className="input-field"
+                      value={settings.openai_base_url}
+                      onChange={(e) => setSettings({ ...settings, openai_base_url: e.target.value })}
+                      placeholder="Base URL (e.g. http://localhost:11434/v1)"
+                    />
+                    <input
+                      className="input-field"
+                      value={settings.openai_model}
+                      onChange={(e) => setSettings({ ...settings, openai_model: e.target.value })}
+                      placeholder="Model (e.g. llama3.1)"
+                    />
+                  </>
+                )}
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      const saved = await api.updateSettings(settings);
+                      setSettings(saved);
+                      setNotice("Settings saved");
+                      setTimeout(() => setNotice(null), 2000);
+                    }}
+                  >
+                    Save settings
+                  </button>
+                  <button
+                    className="btn"
+                    onClick={async () => {
+                      const res = await api.probeEngine();
+                      setProbeMsg(`${res.state}: ${res.detail}`);
+                    }}
+                  >
+                    Test connection
+                  </button>
+                  {probeMsg && <span style={{ fontSize: 12, color: "var(--text-2)" }}>{probeMsg}</span>}
+                </div>
+              </div>
+
+              <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <strong>Languages & Privacy</strong>
+                <div className="grid-2">
+                  <label style={{ fontSize: 12.5 }}>
+                    Transcript language (Whisper)
+                    <select
+                      className="input-field"
+                      style={{ marginTop: 4 }}
+                      value={settings.stt_language ?? "auto"}
+                      onChange={(e) => setSettings({ ...settings, stt_language: e.target.value })}
+                    >
+                      <option value="auto">Auto-detect</option>
+                      <option value="id">Bahasa Indonesia</option>
+                      <option value="en">English</option>
+                      <option value="ja">Japanese</option>
+                      <option value="zh">Chinese</option>
+                      <option value="ko">Korean</option>
+                      <option value="es">Spanish</option>
+                    </select>
+                  </label>
+                  <label style={{ fontSize: 12.5 }}>
+                    Summary language
+                    <select
+                      className="input-field"
+                      style={{ marginTop: 4 }}
+                      value={settings.summary_language}
+                      onChange={(e) => setSettings({ ...settings, summary_language: e.target.value })}
+                    >
+                      <option value="en">English</option>
+                      <option value="id">Bahasa Indonesia</option>
+                    </select>
+                  </label>
+                </div>
+                <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={settings.redact}
+                    onChange={(e) => setSettings({ ...settings, redact: e.target.checked })}
+                  />
+                  Mask sensitive data (emails, links, phone numbers, secret words) before sending to AI
+                </label>
+                <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
+                  <input
+                    type="checkbox"
+                    checked={Boolean(settings.voice_suggest)}
+                    onChange={(e) => setSettings({ ...settings, voice_suggest: e.target.checked })}
+                  />
+                  Opt-in local voiceprint speaker suggestions (biometrics stay 100% on-device)
+                </label>
+              </div>
+
+              <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                <strong>Local Models & Audio Backend</strong>
+                {platform && (
+                  <div style={{ fontSize: 12.5, color: "var(--text-2)" }}>
+                    Platform: <strong>{platform.os}</strong> · Audio backend: <strong>{platform.backend_name}</strong>
+                  </div>
+                )}
+                {models.map((m) => (
+                  <div
+                    key={m.id}
+                    style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, fontSize: 12.5 }}
+                  >
+                    <span>{m.name}</span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span className="pill">{m.installed ? "Installed" : "Not downloaded"}</span>
+                      {!m.installed && (
+                        <button
+                          className="btn"
+                          style={{ padding: "4px 10px", fontSize: 12 }}
+                          disabled={downloadingModelId !== null}
+                          onClick={() => void handleDownloadModel(m.id)}
+                        >
+                          <Download size={12} />{" "}
+                          {downloadingModelId === m.id ? "Downloading…" : "Download"}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}

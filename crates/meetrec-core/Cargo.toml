@@ -1,0 +1,31 @@
+[package]
+name = "meetrec-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Enable embedded whisper.cpp via whisper-rs (requires cmake + C++ toolchain)
+embedded-whisper = ["dep:whisper-rs"]
+# Enable embedded ONNX Runtime diarization/voiceprints (requires ort)
+embedded-onnx = ["dep:ort"]
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+cpal.workspace = true
+dirs.workspace = true
+hound.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+whisper-rs = { version = "0.13", optional = true }
+ort = { version = "2.0.0-rc.9", optional = true }
+
+[dev-dependencies]
+tempfile = "3.14"

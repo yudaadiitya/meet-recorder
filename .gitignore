@@ -1,5 +1,8 @@
 .DS_Store
 .build/
+target/
+desktop/node_modules/
+desktop/dist/
 recorder/build/
 recorder/dist/
 worker/.venv/

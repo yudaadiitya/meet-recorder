@@ -1,0 +1,270 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface MeetingRow {
+  id: string;
+  title: string;
+  date: string;
+  duration_min: number | null;
+  app: string;
+  visibility: string | null;
+  has_summary: boolean;
+  action_items: number;
+}
+
+export interface IndexedChapter {
+  index: number;
+  title: string;
+  start: string;
+  end: string;
+  summary: string;
+}
+
+export interface ActionItem {
+  id: string;
+  title: string;
+  description: string;
+  mentioned_owner: string | null;
+  due: string | null;
+  target: string;
+  priority: string | null;
+  done: boolean;
+  include: boolean;
+  evidence: { quote: string; at: string };
+}
+
+export interface SummaryDoc {
+  status: string;
+  title?: string;
+  summary: string[];
+  summary_at?: string[];
+  chapters: IndexedChapter[];
+  decisions: string[];
+  action_items: ActionItem[];
+  error?: string;
+}
+
+export interface DisplayLine {
+  id: number;
+  at: string;
+  start: number;
+  end: number;
+  label: string;
+  speaker: string;
+  text: string;
+  off_record: boolean;
+}
+
+export interface VoiceSuggestion {
+  labels: string[];
+  name: string;
+  score: number;
+}
+
+export interface MeetingDetailPayload {
+  row: MeetingRow;
+  attendees: string[];
+  summary: SummaryDoc | null;
+  chapters: IndexedChapter[];
+  lines: DisplayLine[];
+  labels: string[];
+  voice_suggestions: VoiceSuggestion[];
+}
+
+export interface SearchHit {
+  meeting_id: string;
+  title: string;
+  date: string;
+  where: string;
+  text: string;
+  at?: string;
+  speaker?: string;
+  owner?: string;
+}
+
+export interface ActionItemRow {
+  id: string;
+  meeting_id: string;
+  meeting: string;
+  date: string;
+  title: string;
+  description: string;
+  owner: string | null;
+  due: string | null;
+  priority: string | null;
+  done: boolean;
+  quote: string;
+  at: string;
+  level: "high" | "medium" | "low";
+}
+
+export interface AskResult {
+  ok: boolean;
+  status: string;
+  answer: string;
+  sources: { meeting_id: string; note: string }[];
+  error?: string | null;
+}
+
+export interface DraftResult {
+  ok: boolean;
+  status: string;
+  message: string;
+  owner?: string | null;
+  error?: string | null;
+}
+
+export interface Settings {
+  schema: string;
+  user_name: string | null;
+  external_sessions_dir: string | null;
+  models_dir: string | null;
+  retention_days: number;
+  detect_apps: string[];
+  detect_confirmed: boolean;
+  summary_engine: string;
+  api_model: string;
+  openai_base_url: string;
+  openai_model: string;
+  redact: boolean;
+  summary_language: string;
+  stt_language: string | null;
+  ui_language: string | null;
+  voice_suggest: boolean | null;
+}
+
+export interface ModelStatus {
+  id: string;
+  group: string;
+  name: string;
+  installed: boolean;
+  size: number;
+  partial_bytes: number;
+  path: string;
+}
+
+export interface CaptureCapabilities {
+  os: string;
+  backend_name: string;
+  supports_system_audio: boolean;
+  supports_process_isolation: boolean;
+}
+
+export interface RecordingStatus {
+  recording: boolean;
+  session_id: string | null;
+  elapsed_secs: number;
+}
+
+export interface TranscriptSegment {
+  id?: number;
+  start: number;
+  end: number;
+  text: string;
+  speaker: string;
+}
+
+export interface TranscriptDoc {
+  schema: string;
+  session_id: string;
+  title?: string | null;
+  attendees: string[];
+  segments: TranscriptSegment[];
+}
+
+const isTauri = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export const api = {
+  async listMeetings(days?: number, query?: string): Promise<MeetingRow[]> {
+    if (!isTauri()) return [];
+    return invoke("list_meetings", { days: days ?? null, query: query ?? null, includePrivate: false });
+  },
+  async getMeetingDetail(meetingId: string): Promise<MeetingDetailPayload> {
+    return invoke("get_meeting_detail", { meetingId, includePrivate: true });
+  },
+  async searchLibrary(query: string): Promise<SearchHit[]> {
+    if (!isTauri()) return [];
+    return invoke("search_library", { query, days: 90, includePrivate: false });
+  },
+  async listAttention(): Promise<ActionItemRow[]> {
+    if (!isTauri()) return [];
+    return invoke("list_attention", { days: 30, includeDone: false, includePrivate: false });
+  },
+  async askAi(question: string): Promise<AskResult> {
+    return invoke("ask_ai", { question, days: 60, includePrivate: false });
+  },
+  async draftFollowup(meetingId: string, itemId: string, previous?: string): Promise<DraftResult> {
+    return invoke("draft_followup_cmd", { meetingId, itemId, previous: previous ?? null });
+  },
+  async toggleActionDone(meetingId: string, itemId: string, done: boolean): Promise<void> {
+    return invoke("toggle_action_done", { meetingId, itemId, done });
+  },
+  async renameSpeaker(meetingId: string, label: string, name: string): Promise<void> {
+    return invoke("rename_speaker", { meetingId, label, name });
+  },
+  async toggleOffRecord(meetingId: string, start: number, end: number, text: string, offRecord: boolean): Promise<void> {
+    return invoke("toggle_off_record", { meetingId, start, end, text, offRecord });
+  },
+  async exportMeeting(meetingId: string, format: "md" | "html", chapter?: number): Promise<string> {
+    return invoke("export_meeting_text", { meetingId, format, chapter: chapter ?? null });
+  },
+  async getSettings(): Promise<Settings> {
+    if (!isTauri()) {
+      return {
+        schema: "meetrec.settings.v1",
+        user_name: null,
+        external_sessions_dir: null,
+        models_dir: null,
+        retention_days: 30,
+        detect_apps: [],
+        detect_confirmed: false,
+        summary_engine: "openai_compat",
+        api_model: "claude-sonnet-5-5",
+        openai_base_url: "http://localhost:11434/v1",
+        openai_model: "llama3.1",
+        redact: true,
+        summary_language: "en",
+        stt_language: "auto",
+        ui_language: null,
+        voice_suggest: false,
+      };
+    }
+    return invoke("get_settings");
+  },
+  async updateSettings(settings: Settings): Promise<Settings> {
+    return invoke("update_settings", { settings });
+  },
+  async probeEngine(): Promise<{ state: string; detail: string }> {
+    return invoke("probe_engine");
+  },
+  async getModelsStatus(): Promise<ModelStatus[]> {
+    if (!isTauri()) return [];
+    return invoke("get_models_status");
+  },
+  async getPlatformInfo(): Promise<CaptureCapabilities> {
+    if (!isTauri()) {
+      return { os: "web-preview", backend_name: "Preview", supports_system_audio: false, supports_process_isolation: false };
+    }
+    return invoke("get_platform_info");
+  },
+  async startRecording(title?: string, visibility?: string): Promise<string> {
+    return invoke("start_recording", { title: title ?? null, visibility: visibility ?? null });
+  },
+  async stopRecording(): Promise<string> {
+    return invoke("stop_recording");
+  },
+  async recordingStatus(): Promise<RecordingStatus> {
+    if (!isTauri()) {
+      return { recording: false, session_id: null, elapsed_secs: 0 };
+    }
+    return invoke("recording_status");
+  },
+  async summarizeMeeting(meetingId: string): Promise<SummaryDoc> {
+    return invoke("summarize_meeting", { meetingId });
+  },
+  async transcribeMeeting(meetingId: string): Promise<TranscriptDoc> {
+    return invoke("transcribe_meeting", { meetingId });
+  },
+  async downloadModel(modelId: string): Promise<ModelStatus> {
+    return invoke("download_model_cmd", { modelId });
+  },
+};
