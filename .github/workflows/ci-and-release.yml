@@ -22,7 +22,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev cmake libclang-dev
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Install pnpm
@@ -59,7 +59,7 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libasound2-dev cmake libclang-dev
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - name: Install pnpm
@@ -80,13 +80,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           projectPath: desktop
+          args: --features embedded-whisper
           tagName: v__VERSION__
           releaseName: "MeetRecorder v__VERSION__"
           releaseBody: |
-            Cross-platform Pure-Rust + Tauri v2 release for macOS, Windows, and Linux.
+            Cross-platform Pure-Rust + Tauri v2 release for macOS, Windows, and Linux — now with **built-in Whisper STT (`embedded-whisper`, Apple Silicon Metal GPU on macOS)** so zero external CLI tools are required!
 
-            - **Local-first & bot-free:** Dual-stream audio capture (macOS CoreAudio Process Tap, Windows WASAPI Loopback, Linux PipeWire/PulseAudio monitor) + local Whisper STT.
+            - **Zero-install local transcription:** Download a Whisper model in-app and transcribe immediately in-process (no `whisper-cli` or Python required).
+            - **Local-first & bot-free:** Dual-stream audio capture (macOS CoreAudio Process Tap, Windows WASAPI Loopback, Linux PipeWire/PulseAudio monitor).
             - **Bring Your Own AI:** Works with Ollama, LM Studio, OpenAI, OpenRouter, Anthropic API, Claude CLI, or Codex CLI with built-in PII redaction.
-            - **Zero Python:** Standalone Rust core, CLI (`meetrec`), and read-only MCP server (`meetrec mcp`).
           releaseDraft: true
           prerelease: false

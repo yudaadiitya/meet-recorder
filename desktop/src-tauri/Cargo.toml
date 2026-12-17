@@ -9,6 +9,10 @@ repository.workspace = true
 name = "meetrec_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+embedded-whisper = ["meetrec-core/embedded-whisper"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

@@ -5,6 +5,7 @@
 
 use std::fs;
 use std::path::Path;
+#[cfg(not(feature = "embedded-whisper"))]
 use std::process::Command;
 
 use anyhow::{bail, Result};
