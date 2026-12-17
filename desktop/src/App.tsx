@@ -5,10 +5,14 @@ import {
   Download,
   EyeOff,
   FileText,
+  FolderOutput,
   Lightbulb,
   Mic,
   Monitor,
   Moon,
+  Pencil,
+  Plus,
+  Printer,
   RefreshCw,
   Search,
   Send,
@@ -16,7 +20,9 @@ import {
   Sparkles,
   Square,
   Sun,
+  Trash2,
   Upload,
+  Users,
   Volume2,
   X,
 } from "lucide-react";
@@ -31,15 +37,45 @@ import {
   MeetingRow,
   ModelStatus,
   RecordingStatus,
+  RoutineRule,
   SearchHit,
   Settings,
+  SummaryTemplate,
   SystemHealth,
   toAssetUrl,
 } from "./api";
 import { AiOrb, OrbState } from "./components/AiOrb";
 
 type ViewTab = "home" | "attention" | "meeting" | "settings";
+type SettingsSubTab = "general" | "templates" | "routines";
 type ThemeMode = "system" | "light" | "dark";
+
+const SPEAKER_COLORS = [
+  "#2563eb",
+  "#059669",
+  "#d97706",
+  "#7c3aed",
+  "#db2777",
+  "#0891b2",
+  "#ea580c",
+  "#4f46e5",
+];
+
+function formatTalkDuration(secs: number): string {
+  const rounded = Math.max(0, Math.round(secs));
+  const mins = Math.floor(rounded / 60);
+  const rem = rounded % 60;
+  if (mins === 0) return `${rem}s`;
+  return `${mins}m ${String(rem).padStart(2, "0")}s`;
+}
+
+function formatHms(secs: number): string {
+  const total = Math.max(0, Math.floor(secs));
+  const h = String(Math.floor(total / 3600)).padStart(2, "0");
+  const m = String(Math.floor((total % 3600) / 60)).padStart(2, "0");
+  const s = String(total % 60).padStart(2, "0");
+  return `${h}:${m}:${s}`;
+}
 
 export default function App() {
   const [tab, setTab] = useState<ViewTab>("home");
@@ -74,11 +110,26 @@ export default function App() {
 
   // Settings & health state
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [settingsTab, setSettingsTab] = useState<SettingsSubTab>("general");
   const [models, setModels] = useState<ModelStatus[]>([]);
   const [platform, setPlatform] = useState<CaptureCapabilities | null>(null);
   const [health, setHealth] = useState<SystemHealth | null>(null);
   const [probeMsg, setProbeMsg] = useState<string | null>(null);
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+
+  // Templates & routines state
+  const [templates, setTemplates] = useState<SummaryTemplate[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
+  const [tplDraft, setTplDraft] = useState<SummaryTemplate | null>(null);
+  const [routines, setRoutines] = useState<RoutineRule[]>([]);
+  const [routineDraft, setRoutineDraft] = useState<RoutineRule | null>(null);
+
+  // Inline speaker rename state
+  const [editingSpeaker, setEditingSpeaker] = useState<{
+    label: string;
+    context: string;
+    value: string;
+  } | null>(null);
 
   // Import WAV dialog state
   const [importOpen, setImportOpen] = useState(false);
@@ -115,7 +166,7 @@ export default function App() {
   }, [theme]);
 
   const refreshLibrary = async () => {
-    const [m, a, s, mods, plat, sysHealth, rec] = await Promise.all([
+    const [m, a, s, mods, plat, sysHealth, rec, tpls, rts] = await Promise.all([
       api.listMeetings(),
       api.listAttention(),
       api.getSettings(),
@@ -123,6 +174,8 @@ export default function App() {
       api.getPlatformInfo(),
       api.getSystemHealth(),
       api.recordingStatus(),
+      api.listTemplates(),
+      api.listRoutines(),
     ]);
     setMeetings(m);
     setAttention(a);
@@ -131,6 +184,8 @@ export default function App() {
     setPlatform(plat);
     setHealth(sysHealth);
     setRecStatus(rec);
+    setTemplates(tpls);
+    setRoutines(rts);
   };
 
   useEffect(() => {
@@ -319,7 +374,7 @@ export default function App() {
     if (!detail || summarizing) return;
     setSummarizing(true);
     try {
-      const res = await api.summarizeMeeting(detail.row.id);
+      const res = await api.summarizeMeeting(detail.row.id, selectedTemplateId || undefined);
       if (res.status === "ok") {
         setDetail(await api.getMeetingDetail(detail.row.id));
         await refreshLibrary();
@@ -332,6 +387,101 @@ export default function App() {
       setNotice(String(e));
     } finally {
       setSummarizing(false);
+    }
+  };
+
+  const handleRunRoutines = async () => {
+    if (!detail) return;
+    try {
+      const report = await api.runRoutines(detail.row.id);
+      if (report.errors.length > 0) {
+        setNotice(report.errors.join("; "));
+      } else if (report.exported.length > 0) {
+        setNotice(`Exported ${report.exported.length} file(s) via routines`);
+      } else if (report.matched_rules.length > 0) {
+        setNotice(`Matched ${report.matched_rules.length} routine(s) (no export folder configured)`);
+      } else {
+        setNotice("No enabled routines matched this meeting");
+      }
+      setTimeout(() => setNotice(null), 3200);
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+
+  const startRenameSpeaker = (label: string, currentName: string, context: string) => {
+    setEditingSpeaker({ label, context, value: currentName });
+  };
+
+  const commitRenameSpeaker = async () => {
+    if (!detail || !editingSpeaker) return;
+    const { label, value } = editingSpeaker;
+    setEditingSpeaker(null);
+    try {
+      await api.renameSpeaker(detail.row.id, label, value);
+      setDetail(await api.getMeetingDetail(detail.row.id));
+      setNotice(`Updated speaker "${label}"`);
+      setTimeout(() => setNotice(null), 2200);
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+
+  const handleSaveTemplate = async () => {
+    if (!tplDraft) return;
+    try {
+      await api.saveTemplate(tplDraft);
+      setTemplates(await api.listTemplates());
+      setTplDraft(null);
+      setNotice("Template saved");
+      setTimeout(() => setNotice(null), 2200);
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+
+  const handleDeleteTemplate = async (id: string) => {
+    try {
+      await api.deleteTemplate(id);
+      setTemplates(await api.listTemplates());
+      if (selectedTemplateId === id) setSelectedTemplateId("");
+      setNotice("Template deleted");
+      setTimeout(() => setNotice(null), 2200);
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+
+  const handleSaveRoutine = async () => {
+    if (!routineDraft) return;
+    try {
+      await api.saveRoutine(routineDraft);
+      setRoutines(await api.listRoutines());
+      setRoutineDraft(null);
+      setNotice("Routine saved");
+      setTimeout(() => setNotice(null), 2200);
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+
+  const handleToggleRoutine = async (rule: RoutineRule) => {
+    try {
+      await api.saveRoutine({ ...rule, enabled: !rule.enabled });
+      setRoutines(await api.listRoutines());
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+
+  const handleDeleteRoutine = async (id: string) => {
+    try {
+      await api.deleteRoutine(id);
+      setRoutines(await api.listRoutines());
+      setNotice("Routine deleted");
+      setTimeout(() => setNotice(null), 2200);
+    } catch (e) {
+      setNotice(String(e));
     }
   };
 
@@ -411,6 +561,76 @@ export default function App() {
     () => attention.filter((a) => a.level === levelTab),
     [attention, levelTab]
   );
+
+  const speakerLanes = useMemo(() => {
+    if (!detail || detail.lines.length === 0) {
+      return { totalDuration: 0, speakers: [], blocks: [] };
+    }
+    const labelOrder: string[] = [];
+    for (const lbl of detail.labels) {
+      if (!labelOrder.includes(lbl)) labelOrder.push(lbl);
+    }
+    for (const line of detail.lines) {
+      if (!labelOrder.includes(line.label)) labelOrder.push(line.label);
+    }
+
+    const colorMap = new Map<string, string>();
+    labelOrder.forEach((lbl, idx) => {
+      colorMap.set(lbl, SPEAKER_COLORS[idx % SPEAKER_COLORS.length]);
+    });
+
+    const statsMap = new Map<
+      string,
+      { label: string; name: string; color: string; secs: number; segments: number }
+    >();
+    let maxEnd = 1;
+    for (const line of detail.lines) {
+      const dur = Math.max(0, line.end - line.start);
+      maxEnd = Math.max(maxEnd, line.end, line.start + 0.5);
+      const existing = statsMap.get(line.label);
+      if (existing) {
+        existing.secs += dur;
+        existing.segments += 1;
+        existing.name = line.speaker;
+      } else {
+        statsMap.set(line.label, {
+          label: line.label,
+          name: line.speaker,
+          color: colorMap.get(line.label) ?? SPEAKER_COLORS[0],
+          secs: dur,
+          segments: 1,
+        });
+      }
+    }
+
+    const totalTalkSecs = Array.from(statsMap.values()).reduce((sum, s) => sum + s.secs, 0);
+    const totalSegments = detail.lines.length;
+    const speakers = Array.from(statsMap.values())
+      .map((s) => ({
+        ...s,
+        pct:
+          totalTalkSecs > 0
+            ? Math.round((s.secs / totalTalkSecs) * 100)
+            : Math.round((s.segments / totalSegments) * 100),
+      }))
+      .sort((a, b) => b.secs - a.secs || b.segments - a.segments);
+
+    const blocks = detail.lines.map((line) => {
+      const start = Math.max(0, line.start);
+      const end = Math.max(line.end, start + 0.25);
+      const leftPct = Math.min(99.4, (start / maxEnd) * 100);
+      const rawWidth = ((end - start) / maxEnd) * 100;
+      const widthPct = Math.min(100 - leftPct, Math.max(0.6, rawWidth));
+      return {
+        line,
+        leftPct,
+        widthPct,
+        color: colorMap.get(line.label) ?? SPEAKER_COLORS[0],
+      };
+    });
+
+    return { totalDuration: maxEnd, speakers, blocks };
+  }, [detail]);
 
   const orbState: OrbState = recStatus.recording
     ? "listening"
@@ -589,7 +809,7 @@ export default function App() {
       <main className="glass-panel">
         <div className="main-scroll">
           {notice && (
-            <div className="glass-card" style={{ marginBottom: 14, borderColor: "var(--ok)", fontSize: 12.5 }}>
+            <div className="glass-card no-print" style={{ marginBottom: 14, borderColor: "var(--ok)", fontSize: 12.5 }}>
               {notice}
             </div>
           )}
@@ -811,7 +1031,7 @@ export default function App() {
 
           {tab === "meeting" && detail && (
             <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
                 <div>
                   <h2 style={{ margin: 0, fontSize: 22 }}>{detail.row.title}</h2>
                   <span style={{ fontSize: 12.5, color: "var(--text-2)" }}>
@@ -819,7 +1039,21 @@ export default function App() {
                     {detail.attendees.length > 0 ? ` · Attendees: ${detail.attendees.join(", ")}` : ""}
                   </span>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
+                <div className="no-print" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  <select
+                    className="input-field template-select"
+                    aria-label="Summary template"
+                    value={selectedTemplateId}
+                    onChange={(e) => setSelectedTemplateId(e.target.value)}
+                    disabled={summarizing}
+                  >
+                    <option value="">Template: Auto (Routine / Default)</option>
+                    {templates.map((tpl) => (
+                      <option key={tpl.id} value={tpl.id}>
+                        {tpl.name}{tpl.builtin ? "" : " (Custom)"}
+                      </option>
+                    ))}
+                  </select>
                   <button
                     className="btn btn-primary"
                     disabled={summarizing}
@@ -832,14 +1066,118 @@ export default function App() {
                         ? "Re-summarize"
                         : "Summarize"}
                   </button>
+                  {routines.some((r) => r.enabled) && (
+                    <button
+                      className="btn"
+                      title="Run matching post-meeting routines for this meeting"
+                      onClick={() => void handleRunRoutines()}
+                    >
+                      <FolderOutput size={13} /> Run Routines
+                    </button>
+                  )}
                   <button className="btn" onClick={() => void handleExport("md")}>
                     <Download size={13} /> Copy MD
                   </button>
                   <button className="btn" onClick={() => void handleExport("html")}>
                     Copy HTML
                   </button>
+                  <button className="btn" onClick={() => window.print()} title="Print or Save as PDF">
+                    <Printer size={13} /> Print / PDF
+                  </button>
                 </div>
               </div>
+
+              {speakerLanes.speakers.length > 0 && (
+                <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 600 }}>
+                      <Users size={15} color="var(--accent)" /> Speaker Lanes
+                    </span>
+                    <span className="no-print" style={{ fontSize: 11.5, color: "var(--text-2)" }}>
+                      Click any block to jump &amp; play · Click a speaker chip to rename
+                    </span>
+                  </div>
+                  <div className="speaker-lanes-track" role="region" aria-label="Speaker timeline">
+                    {speakerLanes.blocks.map(({ line, leftPct, widthPct, color }) => (
+                      <button
+                        key={line.id}
+                        type="button"
+                        className={`speaker-lane-block ${activeLineId === line.id ? "active" : ""} ${line.off_record ? "off-record" : ""}`}
+                        style={{
+                          left: `${leftPct}%`,
+                          width: `${widthPct}%`,
+                          backgroundColor: color,
+                        }}
+                        title={`${line.speaker} (${line.at}): ${line.text.slice(0, 80)}`}
+                        onClick={() => seekAudioTo(line.start, line.id)}
+                      />
+                    ))}
+                  </div>
+                  <div className="speaker-lanes-axis">
+                    <span>00:00:00</span>
+                    <span>{formatHms(speakerLanes.totalDuration)}</span>
+                  </div>
+                  <div className="speaker-chips">
+                    {speakerLanes.speakers.map((sp) => {
+                      const isEditing =
+                        editingSpeaker?.label === sp.label && editingSpeaker?.context === "lane";
+                      if (isEditing) {
+                        return (
+                          <form
+                            key={sp.label}
+                            className="inline-rename-form no-print"
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              void commitRenameSpeaker();
+                            }}
+                          >
+                            <span className="speaker-dot" style={{ backgroundColor: sp.color }} />
+                            <input
+                              className="inline-rename-input"
+                              value={editingSpeaker.value}
+                              onChange={(e) =>
+                                setEditingSpeaker({ ...editingSpeaker, value: e.target.value })
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Escape") setEditingSpeaker(null);
+                              }}
+                              placeholder={sp.label}
+                              autoFocus
+                            />
+                            <button type="submit" className="btn" style={{ padding: "3px 7px", fontSize: 11 }}>
+                              <Check size={11} />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn"
+                              style={{ padding: "3px 7px", fontSize: 11 }}
+                              onClick={() => setEditingSpeaker(null)}
+                            >
+                              <X size={11} />
+                            </button>
+                          </form>
+                        );
+                      }
+                      return (
+                        <button
+                          key={sp.label}
+                          type="button"
+                          className="speaker-chip"
+                          title={`Rename ${sp.name} (${sp.label})`}
+                          onClick={() => startRenameSpeaker(sp.label, sp.name, "lane")}
+                        >
+                          <span className="speaker-dot" style={{ backgroundColor: sp.color }} />
+                          <strong>{sp.name}</strong>
+                          <span style={{ color: "var(--text-2)" }}>
+                            {formatTalkDuration(sp.secs)} · {sp.pct}%
+                          </span>
+                          <Pencil size={11} className="no-print" color="var(--text-2)" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
 
               {activeAudioSrc && (
                 <div className="glass-card audio-player-card">
@@ -966,43 +1304,89 @@ export default function App() {
                       ))}
                     </div>
                   )}
-                  <div style={{ display: "flex", flexDirection: "column", gap: 8, maxHeight: 520, overflowY: "auto" }}>
-                    {detail.lines.map((l) => (
-                      <div
-                        key={l.id}
-                        style={{
-                          padding: "8px 10px",
-                          borderRadius: 10,
-                          background: activeLineId === l.id ? "var(--accent-soft)" : "transparent",
-                          opacity: l.off_record ? 0.5 : 1,
-                        }}
-                      >
-                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 2 }}>
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                            <strong style={{ color: "var(--cyan)" }}>{l.speaker}</strong>
+                  <div className="transcript-list">
+                    {detail.lines.map((l) => {
+                      const isEditingLineSpeaker =
+                        editingSpeaker?.label === l.label &&
+                        editingSpeaker?.context === `line-${l.id}`;
+                      return (
+                        <div
+                          key={l.id}
+                          style={{
+                            padding: "8px 10px",
+                            borderRadius: 10,
+                            background: activeLineId === l.id ? "var(--accent-soft)" : "transparent",
+                            opacity: l.off_record ? 0.5 : 1,
+                          }}
+                        >
+                          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, marginBottom: 2 }}>
+                            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                              {isEditingLineSpeaker ? (
+                                <form
+                                  className="inline-rename-form no-print"
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    void commitRenameSpeaker();
+                                  }}
+                                >
+                                  <input
+                                    className="inline-rename-input"
+                                    value={editingSpeaker.value}
+                                    onChange={(e) =>
+                                      setEditingSpeaker({ ...editingSpeaker, value: e.target.value })
+                                    }
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Escape") setEditingSpeaker(null);
+                                    }}
+                                    placeholder={l.label}
+                                    autoFocus
+                                  />
+                                  <button type="submit" className="btn" style={{ padding: "2px 6px", fontSize: 11 }}>
+                                    <Check size={11} />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn"
+                                    style={{ padding: "2px 6px", fontSize: 11 }}
+                                    onClick={() => setEditingSpeaker(null)}
+                                  >
+                                    <X size={11} />
+                                  </button>
+                                </form>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="speaker-inline-btn"
+                                  title={`Rename ${l.speaker} (${l.label})`}
+                                  onClick={() => startRenameSpeaker(l.label, l.speaker, `line-${l.id}`)}
+                                >
+                                  {l.speaker}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="timestamp-btn"
+                                title="Seek & play audio at this timestamp"
+                                onClick={() => seekAudioTo(l.start, l.id)}
+                              >
+                                {l.at}
+                              </button>
+                            </span>
                             <button
-                              type="button"
-                              className="timestamp-btn"
-                              title="Seek & play audio at this timestamp"
-                              onClick={() => seekAudioTo(l.start, l.id)}
+                              className="btn no-print"
+                              style={{ padding: "2px 6px", fontSize: 11 }}
+                              onClick={async () => {
+                                await api.toggleOffRecord(detail.row.id, l.start, l.end, l.text, !l.off_record);
+                                setDetail(await api.getMeetingDetail(detail.row.id));
+                              }}
                             >
-                              {l.at}
+                              <EyeOff size={11} /> {l.off_record ? "Restore" : "Off record"}
                             </button>
-                          </span>
-                          <button
-                            className="btn"
-                            style={{ padding: "2px 6px", fontSize: 11 }}
-                            onClick={async () => {
-                              await api.toggleOffRecord(detail.row.id, l.start, l.end, l.text, !l.off_record);
-                              setDetail(await api.getMeetingDetail(detail.row.id));
-                            }}
-                          >
-                            <EyeOff size={11} /> {l.off_record ? "Restore" : "Off record"}
-                          </button>
+                          </div>
+                          <div style={{ fontSize: 13, lineHeight: 1.45 }}>{l.text}</div>
                         </div>
-                        <div style={{ fontSize: 13, lineHeight: 1.45 }}>{l.text}</div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               </div>
@@ -1010,8 +1394,30 @@ export default function App() {
           )}
 
           {tab === "settings" && settings && (
-            <div style={{ maxWidth: 680, display: "flex", flexDirection: "column", gap: 14 }}>
-              <h2 style={{ margin: 0, fontSize: 20 }}>Settings</h2>
+            <div style={{ maxWidth: 740, display: "flex", flexDirection: "column", gap: 14 }}>
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+                <h2 style={{ margin: 0, fontSize: 20 }}>Settings</h2>
+                <div className="subtab-bar">
+                  {(
+                    [
+                      ["general", "General"],
+                      ["templates", `Summary Templates (${templates.length})`],
+                      ["routines", `Post-Meeting Routines (${routines.length})`],
+                    ] as [SettingsSubTab, string][]
+                  ).map(([id, label]) => (
+                    <button
+                      key={id}
+                      className={`btn ${settingsTab === id ? "btn-primary" : ""}`}
+                      onClick={() => setSettingsTab(id)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {settingsTab === "general" && (
+                <>
 
               <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <strong>AI Summary Engine</strong>
@@ -1231,6 +1637,355 @@ export default function App() {
                   </div>
                 ))}
               </div>
+                </>
+              )}
+
+              {settingsTab === "templates" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div className="glass-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                    <div>
+                      <strong>Summary Templates</strong>
+                      <div style={{ fontSize: 12, color: "var(--text-2)" }}>
+                        Customize how meetings are summarized. Built-in templates can be cloned into custom ones.
+                      </div>
+                    </div>
+                    <button
+                      className="btn btn-primary"
+                      onClick={() =>
+                        setTplDraft({
+                          id: "",
+                          name: "",
+                          description: "",
+                          instructions: "",
+                          builtin: false,
+                        })
+                      }
+                    >
+                      <Plus size={13} /> New Template
+                    </button>
+                  </div>
+
+                  {tplDraft && (
+                    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10, borderColor: "var(--accent)" }}>
+                      <strong>{tplDraft.id ? `Edit Template (${tplDraft.id})` : "Create Custom Template"}</strong>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                        Name
+                        <input
+                          className="input-field"
+                          placeholder="e.g. Architecture Decision Sync"
+                          value={tplDraft.name}
+                          onChange={(e) => setTplDraft({ ...tplDraft, name: e.target.value })}
+                        />
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                        Description
+                        <input
+                          className="input-field"
+                          placeholder="Short description shown in template picker"
+                          value={tplDraft.description}
+                          onChange={(e) => setTplDraft({ ...tplDraft, description: e.target.value })}
+                        />
+                      </label>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                        Prompt Instructions
+                        <textarea
+                          rows={4}
+                          className="input-field"
+                          placeholder="- Highlight trade-offs, open risks, and final sign-offs..."
+                          value={tplDraft.instructions}
+                          onChange={(e) => setTplDraft({ ...tplDraft, instructions: e.target.value })}
+                        />
+                      </label>
+                      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                        <button className="btn" onClick={() => setTplDraft(null)}>
+                          Cancel
+                        </button>
+                        <button
+                          className="btn btn-primary"
+                          disabled={!tplDraft.name.trim()}
+                          onClick={() => void handleSaveTemplate()}
+                        >
+                          Save Template
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {templates.map((tpl) => (
+                    <div key={tpl.id} className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <strong>{tpl.name}</strong>
+                          <span className="pill">{tpl.builtin ? "Built-in" : "Custom"}</span>
+                          <span style={{ fontSize: 11.5, color: "var(--text-2)" }}>{tpl.id}</span>
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          {tpl.builtin ? (
+                            <button
+                              className="btn"
+                              style={{ padding: "4px 10px", fontSize: 12 }}
+                              onClick={() =>
+                                setTplDraft({
+                                  id: "",
+                                  name: `${tpl.name} (Custom)`,
+                                  description: tpl.description,
+                                  instructions: tpl.instructions,
+                                  builtin: false,
+                                })
+                              }
+                            >
+                              <Copy size={12} /> Duplicate
+                            </button>
+                          ) : (
+                            <>
+                              <button
+                                className="btn"
+                                style={{ padding: "4px 10px", fontSize: 12 }}
+                                onClick={() => setTplDraft({ ...tpl })}
+                              >
+                                <Pencil size={12} /> Edit
+                              </button>
+                              <button
+                                className="btn"
+                                style={{ padding: "4px 10px", fontSize: 12, color: "var(--danger)" }}
+                                onClick={() => void handleDeleteTemplate(tpl.id)}
+                              >
+                                <Trash2 size={12} /> Delete
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                      {tpl.description && (
+                        <span style={{ fontSize: 12.5, color: "var(--text-2)" }}>{tpl.description}</span>
+                      )}
+                      {tpl.instructions && (
+                        <pre
+                          style={{
+                            margin: 0,
+                            padding: "8px 10px",
+                            borderRadius: 10,
+                            background: "var(--glass)",
+                            border: "1px solid var(--glass-border)",
+                            fontSize: 11.5,
+                            whiteSpace: "pre-wrap",
+                            fontFamily: "inherit",
+                          }}
+                        >
+                          {tpl.instructions}
+                        </pre>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {settingsTab === "routines" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div className="glass-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                    <div>
+                      <strong>Post-Meeting Routines</strong>
+                      <div style={{ fontSize: 12, color: "var(--text-2)" }}>
+                        Auto-select a summary template and export Markdown/HTML notes to Obsidian or a local folder after summarization.
+                      </div>
+                    </div>
+                    <button
+                      className="btn btn-primary"
+                      onClick={() =>
+                        setRoutineDraft({
+                          id: "",
+                          name: "",
+                          enabled: true,
+                          match_title: null,
+                          match_app: null,
+                          match_visibility: null,
+                          template_id: null,
+                          export_dir: null,
+                          export_format: "md",
+                        })
+                      }
+                    >
+                      <Plus size={13} /> New Routine
+                    </button>
+                  </div>
+
+                  {routineDraft && (
+                    <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10, borderColor: "var(--accent)" }}>
+                      <strong>{routineDraft.id ? `Edit Routine (${routineDraft.id})` : "Create Post-Meeting Routine"}</strong>
+                      <div className="grid-2">
+                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                          Rule Name
+                          <input
+                            className="input-field"
+                            placeholder="e.g. Daily Standups → Obsidian"
+                            value={routineDraft.name}
+                            onChange={(e) => setRoutineDraft({ ...routineDraft, name: e.target.value })}
+                          />
+                        </label>
+                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                          Match Title (optional substring)
+                          <input
+                            className="input-field"
+                            placeholder="e.g. standup (blank = any)"
+                            value={routineDraft.match_title ?? ""}
+                            onChange={(e) =>
+                              setRoutineDraft({ ...routineDraft, match_title: e.target.value || null })
+                            }
+                          />
+                        </label>
+                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                          Match App (optional)
+                          <input
+                            className="input-field"
+                            placeholder="e.g. chrome, zoom, manual"
+                            value={routineDraft.match_app ?? ""}
+                            onChange={(e) =>
+                              setRoutineDraft({ ...routineDraft, match_app: e.target.value || null })
+                            }
+                          />
+                        </label>
+                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                          Match Visibility
+                          <select
+                            className="input-field"
+                            value={routineDraft.match_visibility ?? ""}
+                            onChange={(e) =>
+                              setRoutineDraft({
+                                ...routineDraft,
+                                match_visibility: e.target.value || null,
+                              })
+                            }
+                          >
+                            <option value="">Any visibility</option>
+                            <option value="tim">Team (tim)</option>
+                            <option value="privat">Private (privat)</option>
+                          </select>
+                        </label>
+                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                          Auto-select Summary Template
+                          <select
+                            className="input-field"
+                            value={routineDraft.template_id ?? ""}
+                            onChange={(e) =>
+                              setRoutineDraft({
+                                ...routineDraft,
+                                template_id: e.target.value || null,
+                              })
+                            }
+                          >
+                            <option value="">None (use default/manual)</option>
+                            {templates.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.name}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                          Export Format
+                          <select
+                            className="input-field"
+                            value={routineDraft.export_format}
+                            onChange={(e) =>
+                              setRoutineDraft({ ...routineDraft, export_format: e.target.value })
+                            }
+                          >
+                            <option value="md">Markdown (.md)</option>
+                            <option value="html">HTML (.html)</option>
+                          </select>
+                        </label>
+                      </div>
+                      <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                        Auto-Export Folder (e.g. Obsidian vault subfolder)
+                        <input
+                          className="input-field"
+                          placeholder="/Users/you/Documents/Obsidian/Meetings"
+                          value={routineDraft.export_dir ?? ""}
+                          onChange={(e) =>
+                            setRoutineDraft({ ...routineDraft, export_dir: e.target.value || null })
+                          }
+                        />
+                      </label>
+                      <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12.5 }}>
+                        <input
+                          type="checkbox"
+                          checked={routineDraft.enabled}
+                          onChange={(e) =>
+                            setRoutineDraft({ ...routineDraft, enabled: e.target.checked })
+                          }
+                        />
+                        Rule enabled
+                      </label>
+                      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                        <button className="btn" onClick={() => setRoutineDraft(null)}>
+                          Cancel
+                        </button>
+                        <button
+                          className="btn btn-primary"
+                          disabled={!routineDraft.name.trim()}
+                          onClick={() => void handleSaveRoutine()}
+                        >
+                          Save Routine
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {routines.length === 0 ? (
+                    <div className="glass-card" style={{ fontSize: 12.5, color: "var(--text-2)" }}>
+                      No post-meeting routines configured yet. Create one to auto-apply templates or export notes to Obsidian.
+                    </div>
+                  ) : (
+                    routines.map((rule) => (
+                      <div key={rule.id} className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                            <strong>{rule.name}</strong>
+                            <span className={`pill ${rule.enabled ? "" : "pill-medium"}`}>
+                              {rule.enabled ? "Enabled" : "Paused"}
+                            </span>
+                            <span className="pill">{rule.export_format.toUpperCase()}</span>
+                          </div>
+                          <div style={{ display: "flex", gap: 6 }}>
+                            <button
+                              className="btn"
+                              style={{ padding: "4px 10px", fontSize: 12 }}
+                              onClick={() => void handleToggleRoutine(rule)}
+                            >
+                              {rule.enabled ? "Pause" : "Enable"}
+                            </button>
+                            <button
+                              className="btn"
+                              style={{ padding: "4px 10px", fontSize: 12 }}
+                              onClick={() => setRoutineDraft({ ...rule })}
+                            >
+                              <Pencil size={12} /> Edit
+                            </button>
+                            <button
+                              className="btn"
+                              style={{ padding: "4px 10px", fontSize: 12, color: "var(--danger)" }}
+                              onClick={() => void handleDeleteRoutine(rule.id)}
+                            >
+                              <Trash2 size={12} /> Delete
+                            </button>
+                          </div>
+                        </div>
+                        <div style={{ fontSize: 12, color: "var(--text-2)", display: "flex", flexWrap: "wrap", gap: 10 }}>
+                          <span>Title: <strong>{rule.match_title ?? "Any"}</strong></span>
+                          <span>App: <strong>{rule.match_app ?? "Any"}</strong></span>
+                          <span>Visibility: <strong>{rule.match_visibility ?? "Any"}</strong></span>
+                          <span>Template: <strong>{rule.template_id ?? "None"}</strong></span>
+                        </div>
+                        {rule.export_dir && (
+                          <div style={{ fontSize: 12, color: "var(--text-2)" }}>
+                            Export folder: <code>{rule.export_dir}</code>
+                          </div>
+                        )}
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

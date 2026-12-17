@@ -107,6 +107,37 @@ pub fn validate_chapters(raw: Option<&Value>) -> Vec<Chapter> {
     out
 }
 
+pub fn build_summary_system_prompt(
+    user_name: &str,
+    language: &str,
+    has_redactions: bool,
+    template_instructions: Option<&str>,
+) -> String {
+    let mut system = format!(
+        "You summarize work meetings from an automatic transcript. \"{user_name}\" is the recording owner (\"Saya\" or \"You\").\n\
+         Fill all JSON fields accurately without inventing facts:\n\
+         - title: concise title (<= 8 words).\n\
+         - summary: 3-7 concise bullet points.\n\
+         - summary_at: matching HH:MM:SS timestamps for each summary bullet.\n\
+         - chapters: 2-6 chronological topic chapters with title, start (HH:MM:SS), end (HH:MM:SS), and 1-sentence summary.\n\
+         - decisions: concrete agreed decisions.\n\
+         - action_items: concrete commitments only (with id A1..An, mentioned_owner, due YYYY-MM-DD or null, target sprint|pribadi, priority High|Medium|Low|null, confidence 0..1, evidence quote + HH:MM:SS)."
+    );
+    if language == "id" {
+        system.push_str("\nWrite every field in natural Indonesian.");
+    } else {
+        system.push_str("\nWrite every field in clear English.");
+    }
+    if has_redactions {
+        system.push_str("\nPreserve bracketed redaction tokens like [EMAIL_1] or [RAHASIA_1] verbatim.");
+    }
+    if let Some(inst) = template_instructions.map(str::trim).filter(|s| !s.is_empty()) {
+        system.push_str("\n\nAdditional template instructions:\n");
+        system.push_str(inst);
+    }
+    system
+}
+
 pub fn summarize_session(
     session_dir: &Path,
     engine: &EngineConfig,
@@ -114,6 +145,26 @@ pub fn summarize_session(
     redact: bool,
     secret_words: Vec<String>,
     language: &str,
+) -> Result<SummaryDoc> {
+    summarize_session_with_template(
+        session_dir,
+        engine,
+        user_name,
+        redact,
+        secret_words,
+        language,
+        None,
+    )
+}
+
+pub fn summarize_session_with_template(
+    session_dir: &Path,
+    engine: &EngineConfig,
+    user_name: &str,
+    redact: bool,
+    secret_words: Vec<String>,
+    language: &str,
+    template_instructions: Option<&str>,
 ) -> Result<SummaryDoc> {
     let meta = load_meta(session_dir)?;
     let raw_transcript: TranscriptDoc =
@@ -154,24 +205,12 @@ pub fn summarize_session(
         prompt = r.redact(&prompt);
     }
 
-    let mut system = format!(
-        "You summarize work meetings from an automatic transcript. \"{user_name}\" is the recording owner (\"Saya\" or \"You\").\n\
-         Fill all JSON fields accurately without inventing facts:\n\
-         - title: concise title (<= 8 words).\n\
-         - summary: 3-7 concise bullet points.\n\
-         - summary_at: matching HH:MM:SS timestamps for each summary bullet.\n\
-         - chapters: 2-6 chronological topic chapters with title, start (HH:MM:SS), end (HH:MM:SS), and 1-sentence summary.\n\
-         - decisions: concrete agreed decisions.\n\
-         - action_items: concrete commitments only (with id A1..An, mentioned_owner, due YYYY-MM-DD or null, target sprint|pribadi, priority High|Medium|Low|null, confidence 0..1, evidence quote + HH:MM:SS)."
+    let system = build_summary_system_prompt(
+        user_name,
+        language,
+        redactor.as_ref().is_some_and(|r| r.total_redacted() > 0),
+        template_instructions,
     );
-    if language == "id" {
-        system.push_str("\nWrite every field in natural Indonesian.");
-    } else {
-        system.push_str("\nWrite every field in clear English.");
-    }
-    if redactor.as_ref().is_some_and(|r| r.total_redacted() > 0) {
-        system.push_str("\nPreserve bracketed redaction tokens like [EMAIL_1] or [RAHASIA_1] verbatim.");
-    }
 
     let reply = structured_call(engine, &system, &prompt, &summary_schema());
     let now_iso = Utc::now().to_rfc3339();
@@ -297,4 +336,28 @@ pub fn summarize_session(
     };
     save_summary(session_dir, &doc)?;
     Ok(doc)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_summary_system_prompt;
+
+    #[test]
+    fn template_instructions_appended_when_non_empty() {
+        let base = build_summary_system_prompt("Yuda", "en", false, None);
+        assert!(!base.contains("Additional template instructions:"));
+
+        let blank = build_summary_system_prompt("Yuda", "en", false, Some("   "));
+        assert_eq!(base, blank);
+
+        let with_tpl = build_summary_system_prompt(
+            "Yuda",
+            "id",
+            true,
+            Some("- Fokus pada blocker dan owner."),
+        );
+        assert!(with_tpl.contains("natural Indonesian"));
+        assert!(with_tpl.contains("Preserve bracketed redaction tokens"));
+        assert!(with_tpl.contains("Additional template instructions:\n- Fokus pada blocker dan owner."));
+    }
 }

@@ -19,7 +19,8 @@ use meetrec_core::redact::load_secret_words;
 use meetrec_core::search::search_meetings;
 use meetrec_core::session::scan_meetings;
 use meetrec_core::settings::{load_settings, save_settings};
-use meetrec_core::summarize::summarize_session;
+use meetrec_core::summarize::summarize_session_with_template;
+use meetrec_core::templates::get_template;
 
 #[derive(Parser)]
 #[command(name = "meetrec", version, about = "Local-first, bot-free meeting recorder CLI & MCP server (pure Rust)")]
@@ -57,6 +58,9 @@ enum Commands {
     /// Generate summary, chapters, decisions, and action items for a session folder
     Summarize {
         session_dir: PathBuf,
+        /// Optional summary template ID (e.g. default, one_on_one, standup, client_call, design_review)
+        #[arg(long)]
+        template: Option<String>,
     },
     /// Transcribe a recorded session folder (mic.wav / system.wav) into transcript.json & transcript.md
     Transcribe {
@@ -357,15 +361,27 @@ fn main() -> Result<()> {
                 bail!("{}", res.error.unwrap_or_else(|| "ask failed".into()));
             }
         }
-        Commands::Summarize { session_dir } => {
+        Commands::Summarize {
+            session_dir,
+            template,
+        } => {
+            let template_instructions = match template {
+                Some(ref id) => {
+                    let tpl = get_template(&state_dir, id)
+                        .ok_or_else(|| anyhow::anyhow!("unknown summary template: {id}"))?;
+                    Some(tpl.instructions)
+                }
+                None => None,
+            };
             let engine = EngineConfig::from_settings(&settings, None, None);
-            let doc = summarize_session(
+            let doc = summarize_session_with_template(
                 &session_dir,
                 &engine,
                 settings.effective_user_name(),
                 settings.redact,
                 load_secret_words(&state_dir),
                 &settings.summary_language,
+                template_instructions.as_deref(),
             )?;
             println!("{}", serde_json::to_string_pretty(&doc)?);
         }

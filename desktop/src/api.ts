@@ -194,6 +194,41 @@ export interface TranscriptDoc {
   segments: TranscriptSegment[];
 }
 
+export interface SummaryTemplate {
+  id: string;
+  name: string;
+  description: string;
+  instructions: string;
+  builtin: boolean;
+}
+
+export interface RoutineRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  match_title: string | null;
+  match_app: string | null;
+  match_visibility: string | null;
+  template_id: string | null;
+  export_dir: string | null;
+  export_format: string;
+}
+
+export interface RoutineExport {
+  rule_id: string;
+  rule_name: string;
+  path: string;
+  format: string;
+}
+
+export interface RoutineRunReport {
+  meeting_id: string;
+  matched_rules: string[];
+  template_id: string | null;
+  exported: RoutineExport[];
+  errors: string[];
+}
+
 const isTauri = () =>
   typeof window !== "undefined" && (tauriIsTauri() || "__TAURI_INTERNALS__" in window);
 
@@ -324,13 +359,44 @@ export const api = {
     }
     return invoke("get_meeting_audio_files", { meetingId });
   },
-  async summarizeMeeting(meetingId: string): Promise<SummaryDoc> {
-    return invoke("summarize_meeting", { meetingId });
+  async summarizeMeeting(meetingId: string, templateId?: string): Promise<SummaryDoc> {
+    return invoke("summarize_meeting", { meetingId, templateId: templateId ?? null });
   },
   async transcribeMeeting(meetingId: string): Promise<TranscriptDoc> {
     return invoke("transcribe_meeting", { meetingId });
   },
   async downloadModel(modelId: string): Promise<ModelStatus> {
     return invoke("download_model_cmd", { modelId });
+  },
+  async listTemplates(): Promise<SummaryTemplate[]> {
+    if (!isTauri()) {
+      return [
+        { id: "default", name: "Default", description: "General work meeting summary", instructions: "", builtin: true },
+        { id: "one_on_one", name: "1-on-1", description: "Check-ins, feedback, and growth", instructions: "", builtin: true },
+        { id: "standup", name: "Daily Standup", description: "Yesterday/today/blockers", instructions: "", builtin: true },
+        { id: "client_call", name: "Client / Sales Call", description: "Client needs, pricing, next steps", instructions: "", builtin: true },
+        { id: "design_review", name: "Design Review", description: "Proposals, trade-offs, decisions", instructions: "", builtin: true },
+      ];
+    }
+    return invoke("list_templates");
+  },
+  async saveTemplate(template: SummaryTemplate): Promise<SummaryTemplate> {
+    return invoke("save_template", { template });
+  },
+  async deleteTemplate(id: string): Promise<void> {
+    return invoke("delete_template", { id });
+  },
+  async listRoutines(): Promise<RoutineRule[]> {
+    if (!isTauri()) return [];
+    return invoke("list_routines");
+  },
+  async saveRoutine(rule: RoutineRule): Promise<RoutineRule> {
+    return invoke("save_routine", { rule });
+  },
+  async deleteRoutine(id: string): Promise<void> {
+    return invoke("delete_routine", { id });
+  },
+  async runRoutines(meetingId: string): Promise<RoutineRunReport> {
+    return invoke("run_routines_cmd", { meetingId });
   },
 };

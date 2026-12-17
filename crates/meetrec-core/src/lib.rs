@@ -11,11 +11,13 @@ pub mod models;
 pub mod paths;
 pub mod pipeline;
 pub mod redact;
+pub mod routines;
 pub mod search;
 pub mod session;
 pub mod settings;
 pub mod stt;
 pub mod summarize;
+pub mod templates;
 pub mod voices;
 
 #[cfg(test)]

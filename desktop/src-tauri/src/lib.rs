@@ -21,12 +21,21 @@ use meetrec_core::models::{catalog, download_model, models_status, ModelStatus};
 use meetrec_core::paths::default_state_dir;
 use meetrec_core::pipeline::{import_wav, process_session};
 use meetrec_core::redact::load_secret_words;
+use meetrec_core::routines::{
+    delete_routine as remove_routine, load_routines, match_routines, run_routines_for_meeting,
+    upsert_routine, RoutineRule, RoutineRunReport,
+};
 use meetrec_core::search::{search_meetings, SearchHit};
 use meetrec_core::session::{
     load_meta, load_summary, save_summary, scan_meetings, Anchor, Annotations, SummaryDoc,
     TranscriptDoc,
 };
 use meetrec_core::settings::{load_settings, save_settings, Settings};
+use meetrec_core::summarize::summarize_session_with_template;
+use meetrec_core::templates::{
+    delete_template as remove_template, get_template, list_templates as core_list_templates,
+    upsert_template, SummaryTemplate,
+};
 use meetrec_core::voices::{load_forgotten, suggest_speakers, VoiceSuggestion};
 use serde::Serialize;
 use tauri::menu::{Menu, MenuItem};
@@ -249,19 +258,95 @@ fn get_meeting_audio_files(app: AppHandle, meeting_id: String) -> Result<Meeting
 }
 
 #[tauri::command]
-async fn summarize_meeting(meeting_id: String) -> Result<SummaryDoc, String> {
+async fn summarize_meeting(
+    meeting_id: String,
+    template_id: Option<String>,
+) -> Result<SummaryDoc, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let (dir, settings, _, m) = find_meeting(&meeting_id, true)?;
+        let (dir, settings, _, mut m) = find_meeting(&meeting_id, true)?;
+        let explicit_tpl = template_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let routines = load_routines(&dir);
+        let matched = match_routines(&routines, &m);
+
+        let template_instructions = if let Some(ref tid) = explicit_tpl {
+            let tpl = get_template(&dir, tid)
+                .ok_or_else(|| format!("Unknown summary template: {tid}"))?;
+            Some(tpl.instructions)
+        } else if let Some(tid) = matched.iter().find_map(|r| {
+            r.template_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        }) {
+            get_template(&dir, tid).map(|t| t.instructions)
+        } else {
+            None
+        };
+
         let engine = EngineConfig::from_settings(&settings, None, None);
-        meetrec_core::summarize::summarize_session(
+        let doc = summarize_session_with_template(
             &m.dir,
             &engine,
             settings.effective_user_name(),
             settings.redact,
             load_secret_words(&dir),
             &settings.summary_language,
+            template_instructions.as_deref(),
         )
+        .map_err(|e| e.to_string())?;
+
+        if doc.is_ok() {
+            m.summary = Some(doc.clone());
+            let _ = run_routines_for_meeting(&dir, &m);
+        }
+        Ok(doc)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+fn list_templates() -> Vec<SummaryTemplate> {
+    core_list_templates(&state_dir())
+}
+
+#[tauri::command]
+fn save_template(template: SummaryTemplate) -> Result<SummaryTemplate, String> {
+    upsert_template(&state_dir(), template).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_template(id: String) -> Result<(), String> {
+    remove_template(&state_dir(), &id)
+        .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn list_routines() -> Vec<RoutineRule> {
+    load_routines(&state_dir())
+}
+
+#[tauri::command]
+fn save_routine(rule: RoutineRule) -> Result<RoutineRule, String> {
+    upsert_routine(&state_dir(), rule).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_routine(id: String) -> Result<(), String> {
+    remove_routine(&state_dir(), &id)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn run_routines_cmd(meeting_id: String) -> Result<RoutineRunReport, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let (dir, _, _, m) = find_meeting(&meeting_id, true)?;
+        run_routines_for_meeting(&dir, &m).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -603,6 +688,13 @@ pub fn run() {
             get_platform_info,
             get_system_health,
             get_meeting_audio_files,
+            list_templates,
+            save_template,
+            delete_template,
+            list_routines,
+            save_routine,
+            delete_routine,
+            run_routines_cmd,
         ])
         .setup(|app| {
             let show = MenuItem::with_id(app, "open", "Open MeetRecorder", true, None::<&str>)?;
@@ -678,5 +770,12 @@ pub fn invoke_handler_list() -> &'static [&'static str] {
         "get_platform_info",
         "get_system_health",
         "get_meeting_audio_files",
+        "list_templates",
+        "save_template",
+        "delete_template",
+        "list_routines",
+        "save_routine",
+        "delete_routine",
+        "run_routines_cmd",
     ]
 }
