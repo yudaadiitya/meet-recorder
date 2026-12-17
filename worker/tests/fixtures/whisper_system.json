@@ -1,0 +1,14 @@
+{
+  "systeminfo": "AVX = 0 | NEON = 1 | METAL = 1",
+  "model": {"type": "large v3"},
+  "params": {"model": "ggml-large-v3-turbo.bin", "language": "id", "translate": false},
+  "result": {"language": "id"},
+  "transcription": [
+    {"timestamps": {"from": "00:00:01,000", "to": "00:00:04,200"}, "offsets": {"from": 1000, "to": 4200},
+     "text": " Oke, kita mulai sprint review hari ini."},
+    {"timestamps": {"from": "00:00:04,200", "to": "00:00:05,000"}, "offsets": {"from": 4200, "to": 5000},
+     "text": " [Musik]"},
+    {"timestamps": {"from": "00:00:05,000", "to": "00:00:09,500"}, "offsets": {"from": 5000, "to": 9500},
+     "text": " Budi tolong deploy ke staging hari Jumat ya."}
+  ]
+}

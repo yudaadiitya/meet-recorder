@@ -1,0 +1,9 @@
+.DS_Store
+.build/
+recorder/build/
+recorder/dist/
+worker/.venv/
+worker/__pycache__/
+worker/.pytest_cache/
+worker/.ruff_cache/
+*.pyc

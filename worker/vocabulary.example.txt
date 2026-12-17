@@ -1,0 +1,7 @@
+# Kosakata untuk transkripsi: satu istilah per baris, dengan ejaan yang benar.
+# Isi dengan nama produk, fitur, istilah teknis, dan nama rekan kerja Anda supaya tidak salah dengar.
+# Baris yang diawali # diabaikan.
+#
+# Koreksi salah dengar: `Istilah <= salah1, salah2`
+#   contoh:  Kubernetes <= kuber netes, kuber nets
+# Komentar di akhir baris juga boleh:  Budi Santoso  # nama rekan
