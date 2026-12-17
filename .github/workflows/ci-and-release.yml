@@ -89,4 +89,4 @@ jobs:
             - **Bring Your Own AI:** Works with Ollama, LM Studio, OpenAI, OpenRouter, Anthropic API, Claude CLI, or Codex CLI with built-in PII redaction.
             - **Zero Python:** Standalone Rust core, CLI (`meetrec`), and read-only MCP server (`meetrec mcp`).
           releaseDraft: true
-          prerelease: true
+          prerelease: false
