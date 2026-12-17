@@ -9,21 +9,6 @@ on:
     branches: [main]
 
 jobs:
-  test:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
-      - name: Python worker tests
-        run: uv run --python 3.12 --project worker pytest
-      - name: Swift tests
-        run: swift test --package-path recorder
-      - name: Localization string audit
-        run: ./recorder/scripts/check-strings.sh
-
   rust-tauri-ci:
     strategy:
       fail-fast: false
@@ -56,7 +41,7 @@ jobs:
       - name: Run Rust workspace tests
         run: cargo test --workspace
       - name: Run Rust workspace clippy
-        run: cargo clippy --workspace -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   tauri-release:
     needs: rust-tauri-ci
@@ -97,46 +82,11 @@ jobs:
           projectPath: desktop
           tagName: v__VERSION__
           releaseName: "MeetRecorder v__VERSION__"
-          releaseBody: "Cross-platform Pure-Rust + Tauri v2 release for macOS, Windows, and Linux."
-          releaseDraft: true
-          prerelease: false
+          releaseBody: |
+            Cross-platform Pure-Rust + Tauri v2 release for macOS, Windows, and Linux.
 
-  release-dmg:
-    needs: test
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-15
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install bundling tools
-        run: brew install uv ffmpeg whisper-cpp
-      - name: Import Developer ID certificate (optional)
-        env:
-          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-        run: |
-          if [ -z "${MACOS_CERT_P12:-}" ]; then
-            echo "No Developer ID certificate configured; will use ad-hoc signing."
-            exit 0
-          fi
-          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
-          security create-keychain -p "build" "$KEYCHAIN"
-          security set-keychain-settings -lut 21600 "$KEYCHAIN"
-          security unlock-keychain -p "build" "$KEYCHAIN"
-          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          security import "$RUNNER_TEMP/cert.p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
-          security list-keychains -d user -s "$KEYCHAIN"
-          security set-key-partition-list -S apple-tool:,apple: -k "build" "$KEYCHAIN"
-      - name: Build bundled DMG
-        env:
-          SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY || '-' }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: ./recorder/scripts/make-dmg.sh
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: recorder/dist/MeetRecorder-*.dmg
-          generate_release_notes: true
+            - **Local-first & bot-free:** Dual-stream audio capture (macOS CoreAudio Process Tap, Windows WASAPI Loopback, Linux PipeWire/PulseAudio monitor) + local Whisper STT.
+            - **Bring Your Own AI:** Works with Ollama, LM Studio, OpenAI, OpenRouter, Anthropic API, Claude CLI, or Codex CLI with built-in PII redaction.
+            - **Zero Python:** Standalone Rust core, CLI (`meetrec`), and read-only MCP server (`meetrec mcp`).
+          releaseDraft: true
+          prerelease: true

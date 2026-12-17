@@ -1,12 +1,4 @@
 .DS_Store
-.build/
 target/
 desktop/node_modules/
 desktop/dist/
-recorder/build/
-recorder/dist/
-worker/.venv/
-worker/__pycache__/
-worker/.pytest_cache/
-worker/.ruff_cache/
-*.pyc
