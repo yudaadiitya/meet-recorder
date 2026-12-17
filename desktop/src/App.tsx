@@ -16,7 +16,9 @@ import {
   Sparkles,
   Square,
   Sun,
+  Upload,
   Volume2,
+  X,
 } from "lucide-react";
 import {
   ActionItemRow,
@@ -31,6 +33,7 @@ import {
   RecordingStatus,
   SearchHit,
   Settings,
+  SystemHealth,
   toAssetUrl,
 } from "./api";
 import { AiOrb, OrbState } from "./components/AiOrb";
@@ -69,12 +72,20 @@ export default function App() {
   const pendingSeekRef = useRef<number | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Settings state
+  // Settings & health state
   const [settings, setSettings] = useState<Settings | null>(null);
   const [models, setModels] = useState<ModelStatus[]>([]);
   const [platform, setPlatform] = useState<CaptureCapabilities | null>(null);
+  const [health, setHealth] = useState<SystemHealth | null>(null);
   const [probeMsg, setProbeMsg] = useState<string | null>(null);
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
+
+  // Import WAV dialog state
+  const [importOpen, setImportOpen] = useState(false);
+  const [importPath, setImportPath] = useState("");
+  const [importTitle, setImportTitle] = useState("");
+  const [importTranscribe, setImportTranscribe] = useState(true);
+  const [importing, setImporting] = useState(false);
 
   // Recording & processing state
   const [recStatus, setRecStatus] = useState<RecordingStatus>({
@@ -104,12 +115,13 @@ export default function App() {
   }, [theme]);
 
   const refreshLibrary = async () => {
-    const [m, a, s, mods, plat, rec] = await Promise.all([
+    const [m, a, s, mods, plat, sysHealth, rec] = await Promise.all([
       api.listMeetings(),
       api.listAttention(),
       api.getSettings(),
       api.getModelsStatus(),
       api.getPlatformInfo(),
+      api.getSystemHealth(),
       api.recordingStatus(),
     ]);
     setMeetings(m);
@@ -117,6 +129,7 @@ export default function App() {
     setSettings(s);
     setModels(mods);
     setPlatform(plat);
+    setHealth(sysHealth);
     setRecStatus(rec);
   };
 
@@ -328,12 +341,52 @@ export default function App() {
     try {
       const updated = await api.downloadModel(modelId);
       setModels(await api.getModelsStatus());
+      setHealth(await api.getSystemHealth());
       setNotice(`Downloaded ${updated.name}`);
       setTimeout(() => setNotice(null), 3000);
     } catch (e) {
       setNotice(`Download failed: ${String(e)}`);
     } finally {
       setDownloadingModelId(null);
+    }
+  };
+
+  const handleImportWav = async () => {
+    const path = importPath.trim();
+    if (!path || importing) return;
+    setImporting(true);
+    try {
+      const sessionId = await api.importWav(path, importTitle.trim() || undefined, "tim");
+      setImportOpen(false);
+      setImportPath("");
+      setImportTitle("");
+      const hasWhisper = models.some((m) => m.group === "whisper" && m.installed);
+      if (importTranscribe && hasWhisper) {
+        setTranscribing(true);
+        setNotice(`Imported ${sessionId}. Transcribing…`);
+        try {
+          await api.transcribeMeeting(sessionId);
+          await refreshLibrary();
+          await openMeeting(sessionId);
+          setNotice(`Imported and transcribed ${sessionId}`);
+        } catch (e) {
+          await refreshLibrary();
+          setNotice(`Imported WAV (${sessionId}), transcription failed: ${String(e)}`);
+        } finally {
+          setTranscribing(false);
+        }
+      } else {
+        await refreshLibrary();
+        setNotice(
+          hasWhisper
+            ? `Imported WAV (${sessionId}).`
+            : `Imported WAV (${sessionId}). Download a Whisper model in Settings to transcribe.`
+        );
+      }
+    } catch (e) {
+      setNotice(`Import failed: ${String(e)}`);
+    } finally {
+      setImporting(false);
     }
   };
 
@@ -445,6 +498,15 @@ export default function App() {
                   <Mic size={13} /> Record
                 </>
               )}
+            </button>
+
+            <button
+              className="btn"
+              style={{ justifyContent: "center" }}
+              disabled={importing || transcribing}
+              onClick={() => setImportOpen(true)}
+            >
+              <Upload size={13} /> Import WAV
             </button>
 
             {recStatus.recording && (
@@ -1007,6 +1069,7 @@ export default function App() {
                     onClick={async () => {
                       const saved = await api.updateSettings(settings);
                       setSettings(saved);
+                      setHealth(await api.getSystemHealth());
                       setNotice("Settings saved");
                       setTimeout(() => setNotice(null), 2000);
                     }}
@@ -1077,6 +1140,67 @@ export default function App() {
                 </label>
               </div>
 
+              <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <strong>System Health</strong>
+                  <button
+                    className="btn"
+                    style={{ padding: "4px 10px", fontSize: 12 }}
+                    onClick={async () => setHealth(await api.getSystemHealth())}
+                  >
+                    <RefreshCw size={12} /> Refresh
+                  </button>
+                </div>
+                {health && (
+                  <>
+                    <div className="health-grid">
+                      <div className="health-item">
+                        <span className="health-label">OS & Audio Backend</span>
+                        <span className="health-value" title={`${health.os} · ${health.audio_backend}`}>
+                          {health.os} · {health.audio_backend}
+                        </span>
+                      </div>
+                      <div className="health-item">
+                        <span className="health-label">Whisper Backend</span>
+                        <span
+                          className="health-value"
+                          title={health.whisper_cli_path ?? health.whisper_backend}
+                        >
+                          {health.whisper_cli_path
+                            ? `whisper-cli (${health.whisper_cli_path})`
+                            : health.whisper_backend === "embedded-whisper"
+                              ? "embedded-whisper"
+                              : "whisper-cli (not found)"}
+                        </span>
+                      </div>
+                      <div className="health-item">
+                        <span className="health-label">Installed Whisper Models</span>
+                        <span className="health-value">{health.installed_whisper_models}</span>
+                      </div>
+                      <div className="health-item">
+                        <span className="health-label">AI Engine & Model</span>
+                        <span className="health-value" title={`${health.ai_engine} · ${health.ai_model}`}>
+                          {health.ai_engine} · {health.ai_model}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="health-item">
+                      <span className="health-label">Sessions Root</span>
+                      <span className="health-value" style={{ fontSize: 12 }} title={health.sessions_root}>
+                        {health.sessions_root}
+                      </span>
+                    </div>
+                    {health.warnings.length > 0 && (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 11.5, color: "var(--warn)" }}>
+                        {health.warnings.map((w, idx) => (
+                          <span key={idx}>• {w}</span>
+                        ))}
+                      </div>
+                    )}
+                  </>
+                )}
+              </div>
+
               <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
                 <strong>Local Models & Audio Backend</strong>
                 {platform && (
@@ -1111,6 +1235,71 @@ export default function App() {
           )}
         </div>
       </main>
+
+      {importOpen && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!importing) setImportOpen(false);
+          }}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <strong style={{ fontSize: 15 }}>Import WAV</strong>
+              <button
+                className="btn"
+                style={{ padding: "4px 8px" }}
+                disabled={importing}
+                onClick={() => setImportOpen(false)}
+              >
+                <X size={13} />
+              </button>
+            </div>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+              WAV file path
+              <input
+                className="input-field"
+                placeholder="/path/to/recording.wav"
+                value={importPath}
+                onChange={(e) => setImportPath(e.target.value)}
+                autoFocus
+              />
+            </label>
+            <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+              Title (optional)
+              <input
+                className="input-field"
+                placeholder="Defaults to WAV filename"
+                value={importTitle}
+                onChange={(e) => setImportTitle(e.target.value)}
+              />
+            </label>
+            <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 12.5 }}>
+              <input
+                type="checkbox"
+                checked={importTranscribe && models.some((m) => m.group === "whisper" && m.installed)}
+                disabled={!models.some((m) => m.group === "whisper" && m.installed)}
+                onChange={(e) => setImportTranscribe(e.target.checked)}
+              />
+              {models.some((m) => m.group === "whisper" && m.installed)
+                ? "Transcribe immediately after import"
+                : "Download a Whisper model in Settings to auto-transcribe"}
+            </label>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+              <button className="btn" disabled={importing} onClick={() => setImportOpen(false)}>
+                Cancel
+              </button>
+              <button
+                className="btn btn-primary"
+                disabled={importing || !importPath.trim()}
+                onClick={() => void handleImportWav()}
+              >
+                <Upload size={13} /> {importing ? "Importing…" : "Import"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

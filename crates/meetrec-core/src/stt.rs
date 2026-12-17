@@ -13,6 +13,7 @@ use serde_json::Value;
 
 use crate::audio::echo_gate::{collapse_repeats, is_noise_text};
 use crate::session::Segment;
+#[cfg(not(feature = "embedded-whisper"))]
 use crate::settings::find_tool;
 
 #[derive(Debug, Clone)]

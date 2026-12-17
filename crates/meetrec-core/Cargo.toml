@@ -30,3 +30,6 @@ ort = { version = "2.0.0-rc.9", optional = true }
 
 [dev-dependencies]
 tempfile = "3.14"
+
+[build-dependencies]
+cc = "1.1"

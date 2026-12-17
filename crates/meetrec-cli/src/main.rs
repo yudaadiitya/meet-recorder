@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 
 use meetrec_core::assist::ask;
+use meetrec_core::doctor::check_system_health;
 use meetrec_core::export::{build_export, to_html, to_markdown};
 use meetrec_core::history::{action_items, chapters, meeting_row, transcript_slice};
 use meetrec_core::llm::{probe_openai_compat, EngineConfig};
@@ -89,6 +90,11 @@ enum Commands {
     Models {
         #[arg(long)]
         download: Option<String>,
+    },
+    /// Check system audio backend, Whisper STT, AI engine, and storage health
+    Doctor {
+        #[arg(long)]
+        json: bool,
     },
     /// Show or update settings.json
     Settings {
@@ -422,6 +428,37 @@ fn main() -> Result<()> {
                 println!("Ready: {}", path.display());
             } else {
                 println!("{}", serde_json::to_string_pretty(&models_status(&mdir))?);
+            }
+        }
+        Commands::Doctor { json } => {
+            let health = check_system_health(&state_dir, &settings);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&health)?);
+            } else {
+                let whisper_label = match &health.whisper_cli_path {
+                    Some(p) => format!("{} ({p})", health.whisper_backend),
+                    None if health.whisper_backend == "whisper-cli" => {
+                        "whisper-cli (not found)".to_string()
+                    }
+                    None => health.whisper_backend.clone(),
+                };
+                println!("OS:              {}", health.os);
+                println!(
+                    "Audio Backend:   {} (system audio: {})",
+                    health.audio_backend,
+                    if health.supports_system_audio { "yes" } else { "no" }
+                );
+                println!("Whisper Backend: {whisper_label}");
+                println!("Whisper Models:  {} installed", health.installed_whisper_models);
+                println!("AI Engine:       {} ({})", health.ai_engine, health.ai_model);
+                println!("Sessions Root:   {}", health.sessions_root);
+                println!("Models Dir:      {}", health.models_dir);
+                if !health.warnings.is_empty() {
+                    println!("Warnings:");
+                    for w in &health.warnings {
+                        println!("  - {w}");
+                    }
+                }
             }
         }
         Commands::Settings {

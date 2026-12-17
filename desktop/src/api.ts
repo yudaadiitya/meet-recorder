@@ -149,6 +149,20 @@ export interface CaptureCapabilities {
   supports_process_isolation: boolean;
 }
 
+export interface SystemHealth {
+  os: string;
+  audio_backend: string;
+  supports_system_audio: boolean;
+  whisper_backend: string;
+  whisper_cli_path: string | null;
+  installed_whisper_models: number;
+  ai_engine: string;
+  ai_model: string;
+  sessions_root: string;
+  models_dir: string;
+  warnings: string[];
+}
+
 export interface RecordingStatus {
   recording: boolean;
   session_id: string | null;
@@ -258,6 +272,31 @@ export const api = {
       return { os: "web-preview", backend_name: "Preview", supports_system_audio: false, supports_process_isolation: false };
     }
     return invoke("get_platform_info");
+  },
+  async getSystemHealth(): Promise<SystemHealth> {
+    if (!isTauri()) {
+      return {
+        os: "web-preview",
+        audio_backend: "Preview",
+        supports_system_audio: false,
+        whisper_backend: "whisper-cli",
+        whisper_cli_path: null,
+        installed_whisper_models: 0,
+        ai_engine: "openai_compat",
+        ai_model: "llama3.1",
+        sessions_root: "-",
+        models_dir: "-",
+        warnings: [],
+      };
+    }
+    return invoke("get_system_health");
+  },
+  async importWav(wavPath: string, title?: string, visibility?: string): Promise<string> {
+    return invoke("import_wav_cmd", {
+      wavPath,
+      title: title ?? null,
+      visibility: visibility ?? null,
+    });
   },
   async startRecording(title?: string, visibility?: string): Promise<string> {
     return invoke("start_recording", { title: title ?? null, visibility: visibility ?? null });

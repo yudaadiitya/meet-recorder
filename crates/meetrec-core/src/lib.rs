@@ -2,6 +2,7 @@
 
 pub mod assist;
 pub mod audio;
+pub mod doctor;
 pub mod export;
 pub mod history;
 pub mod llm;

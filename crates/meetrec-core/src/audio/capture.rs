@@ -290,10 +290,20 @@ fn open_mic_stream(
     Ok((stream, sample_rate, None))
 }
 
+#[cfg(target_os = "macos")]
+#[allow(dead_code)]
+enum SystemLoopbackStream {
+    ProcessTap(crate::audio::macos_tap::MacOsTapStream),
+    Cpal(cpal::Stream),
+}
+
+#[cfg(not(target_os = "macos"))]
+type SystemLoopbackStream = cpal::Stream;
+
 fn open_system_loopback_stream(
     tx: mpsc::Sender<Vec<i16>>,
     level: Arc<AtomicU32>,
-) -> Result<(cpal::Stream, u32, Option<String>)> {
+) -> Result<(SystemLoopbackStream, u32, Option<String>)> {
     #[cfg(target_os = "windows")]
     {
         let host = cpal::default_host();
@@ -344,33 +354,44 @@ fn open_system_loopback_stream(
 
     #[cfg(target_os = "macos")]
     {
-        let host = cpal::default_host();
-        let devices = host
-            .input_devices()
-            .context("Failed to enumerate macOS audio input devices")?;
-        let mut found = None;
-        for dev in devices {
-            let name = device_display_name(&dev);
-            if is_macos_loopback_device_name(&name) {
-                found = Some((dev, name));
-                break;
+        match crate::audio::macos_tap::open_macos_process_tap(tx.clone(), Arc::clone(&level)) {
+            Ok((tap_stream, sample_rate, note)) => Ok((
+                SystemLoopbackStream::ProcessTap(tap_stream),
+                sample_rate,
+                note.or_else(|| Some("CoreAudio Process Tap active".to_string())),
+            )),
+            Err(tap_err) => {
+                let host = cpal::default_host();
+                let mut found = None;
+                if let Ok(devices) = host.input_devices() {
+                    for dev in devices {
+                        let name = device_display_name(&dev);
+                        if is_macos_loopback_device_name(&name) {
+                            found = Some((dev, name));
+                            break;
+                        }
+                    }
+                }
+                if let Some((device, dev_name)) = found {
+                    let supported = device.default_input_config().with_context(|| {
+                        format!("Failed to query loopback input config for \"{dev_name}\"")
+                    })?;
+                    let (stream, sample_rate) =
+                        build_stream_from_config(&device, supported, tx, level)?;
+                    stream.play()?;
+                    return Ok((
+                        SystemLoopbackStream::Cpal(stream),
+                        sample_rate,
+                        Some(format!(
+                            "Loopback device active ({dev_name}); CoreAudio Process Tap fallback: {tap_err}"
+                        )),
+                    ));
+                }
+                bail!(
+                    "CoreAudio Process Tap unavailable ({tap_err}) and no virtual loopback device (BlackHole/Loopback/Soundflower) found; recording mic-only. Grant System Audio Recording permission in System Settings > Privacy & Security > Screen & System Audio Recording to capture system audio on macOS 14.2+."
+                );
             }
         }
-        let (device, dev_name) = found.context(
-            "CoreAudio Process Tap not attached (no virtual loopback device such as BlackHole, Loopback, Soundflower, or Aggregate found); recording mic-only",
-        )?;
-        let supported = device
-            .default_input_config()
-            .with_context(|| format!("Failed to query loopback input config for \"{dev_name}\""))?;
-        let (stream, sample_rate) = build_stream_from_config(&device, supported, tx, level)?;
-        stream.play()?;
-        Ok((
-            stream,
-            sample_rate,
-            Some(format!(
-                "Loopback device active ({dev_name}); CoreAudio Process Tap hook ready"
-            )),
-        ))
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]

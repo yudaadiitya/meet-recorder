@@ -2,7 +2,7 @@
 //! Keeps a lightweight tray process alive when the main window is closed (destroying the WebView to save RAM).
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -11,6 +11,7 @@ use meetrec_core::audio::capture::{
     begin_session, finish_session, platform_capabilities, AudioCaptureBackend, CaptureCapabilities,
     DualStreamRecorder,
 };
+use meetrec_core::doctor::{check_system_health, SystemHealth};
 use meetrec_core::export::{build_export, to_html, to_markdown};
 use meetrec_core::history::{
     action_items, chapters, fmt_ts, meeting_row, ActionItemRow, IndexedChapter, MeetingRow,
@@ -18,7 +19,7 @@ use meetrec_core::history::{
 use meetrec_core::llm::{probe_openai_compat, EngineConfig};
 use meetrec_core::models::{catalog, download_model, models_status, ModelStatus};
 use meetrec_core::paths::default_state_dir;
-use meetrec_core::pipeline::process_session;
+use meetrec_core::pipeline::{import_wav, process_session};
 use meetrec_core::redact::load_secret_words;
 use meetrec_core::search::{search_meetings, SearchHit};
 use meetrec_core::session::{
@@ -280,6 +281,38 @@ async fn transcribe_meeting(meeting_id: String) -> Result<TranscriptDoc, String>
 }
 
 #[tauri::command]
+async fn import_wav_cmd(
+    wav_path: String,
+    title: Option<String>,
+    visibility: Option<String>,
+) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let trimmed_path = wav_path.trim();
+        if trimmed_path.is_empty() {
+            return Err("WAV file path is required".to_string());
+        }
+        let dir = state_dir();
+        let settings = load_settings(&dir);
+        let sessions_root = settings.active_sessions_root(&dir);
+        let vis = visibility
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .unwrap_or("tim");
+        let clean_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty());
+        let session_dir = import_wav(Path::new(trimmed_path), &sessions_root, vis, clean_title)
+            .map_err(|e| e.to_string())?;
+        let meta = load_meta(&session_dir).map_err(|e| e.to_string())?;
+        Ok(meta.id)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 async fn download_model_cmd(model_id: String) -> Result<ModelStatus, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dir = state_dir();
@@ -521,6 +554,13 @@ fn get_platform_info() -> CaptureCapabilities {
     platform_capabilities()
 }
 
+#[tauri::command]
+fn get_system_health() -> SystemHealth {
+    let dir = state_dir();
+    let settings = load_settings(&dir);
+    check_system_health(&dir, &settings)
+}
+
 fn open_or_focus_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -544,6 +584,7 @@ pub fn run() {
             recording_status,
             summarize_meeting,
             transcribe_meeting,
+            import_wav_cmd,
             download_model_cmd,
             list_meetings,
             get_meeting_detail,
@@ -560,6 +601,7 @@ pub fn run() {
             probe_engine,
             get_models_status,
             get_platform_info,
+            get_system_health,
             get_meeting_audio_files,
         ])
         .setup(|app| {
@@ -617,6 +659,7 @@ pub fn invoke_handler_list() -> &'static [&'static str] {
         "recording_status",
         "summarize_meeting",
         "transcribe_meeting",
+        "import_wav_cmd",
         "download_model_cmd",
         "list_meetings",
         "get_meeting_detail",
@@ -633,6 +676,7 @@ pub fn invoke_handler_list() -> &'static [&'static str] {
         "probe_engine",
         "get_models_status",
         "get_platform_info",
+        "get_system_health",
         "get_meeting_audio_files",
     ]
 }
