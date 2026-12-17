@@ -279,3 +279,44 @@ pub fn serve_stdio<R: BufRead, W: Write>(
     }
     Ok(())
 }
+
+/// Generate a ready-to-paste `mcpServers` JSON snippet for Claude Desktop / Cursor / OpenCode.
+pub fn mcp_client_snippet(binary_path: &Path) -> Value {
+    let raw = binary_path.to_string_lossy();
+    let command = if raw.trim().is_empty() {
+        "meetrec".to_string()
+    } else {
+        raw.into_owned()
+    };
+    json!({
+        "mcpServers": {
+            "meetrecorder": {
+                "command": command,
+                "args": ["mcp"]
+            }
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn mcp_client_snippet_formats_command_and_fallback() {
+        let with_path = mcp_client_snippet(Path::new("/usr/local/bin/meetrec"));
+        assert_eq!(
+            with_path["mcpServers"]["meetrecorder"]["command"],
+            "/usr/local/bin/meetrec"
+        );
+        assert_eq!(
+            with_path["mcpServers"]["meetrecorder"]["args"],
+            json!(["mcp"])
+        );
+
+        let empty = mcp_client_snippet(Path::new(""));
+        assert_eq!(empty["mcpServers"]["meetrecorder"]["command"], "meetrec");
+    }
+}

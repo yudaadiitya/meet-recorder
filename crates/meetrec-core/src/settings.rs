@@ -46,6 +46,9 @@ pub struct Settings {
     pub stt_language: Option<String>,
     #[serde(default)]
     pub ui_language: Option<String>,
+    /// Optional local `.ics` calendar file path for upcoming meeting schedule.
+    #[serde(default)]
+    pub calendar_ics_path: Option<String>,
     /// Opt-in local voiceprint suggestions (off by default in the public OSS build).
     #[serde(default)]
     pub voice_suggest: Option<bool>,
@@ -94,6 +97,7 @@ impl Default for Settings {
             summary_language: default_summary_language(),
             stt_language: None,
             ui_language: None,
+            calendar_ics_path: None,
             voice_suggest: Some(false),
         }
     }
@@ -212,4 +216,30 @@ pub fn find_tool(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::tempdir;
+
+    use super::*;
+
+    #[test]
+    fn settings_deserializes_legacy_json_without_calendar_ics_path() {
+        let tmp = tempdir().unwrap();
+        let legacy = serde_json::json!({
+            "schema": SETTINGS_SCHEMA,
+            "summary_engine": "openai_compat",
+            "openai_base_url": "http://localhost:11434/v1",
+            "openai_model": "llama3.1"
+        });
+        fs::write(
+            tmp.path().join(SETTINGS_FILENAME),
+            serde_json::to_string(&legacy).unwrap(),
+        )
+        .unwrap();
+        let loaded = load_settings(tmp.path());
+        assert_eq!(loaded.calendar_ics_path, None);
+        assert_eq!(loaded.ui_language, None);
+    }
 }

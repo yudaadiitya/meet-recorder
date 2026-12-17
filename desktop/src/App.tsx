@@ -1,12 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookOpen,
+  Calendar,
   Check,
+  CheckCircle2,
   Copy,
   Download,
   EyeOff,
   FileText,
   FolderOutput,
   Lightbulb,
+  Lock,
   Mic,
   Monitor,
   Moon,
@@ -20,6 +24,7 @@ import {
   Sparkles,
   Square,
   Sun,
+  Terminal,
   Trash2,
   Upload,
   Users,
@@ -30,8 +35,10 @@ import {
   ActionItemRow,
   api,
   AskResult,
+  CalendarEvent,
   CaptureCapabilities,
   DraftResult,
+  McpConfigPayload,
   MeetingAudioFiles,
   MeetingDetailPayload,
   MeetingRow,
@@ -45,10 +52,22 @@ import {
   toAssetUrl,
 } from "./api";
 import { AiOrb, OrbState } from "./components/AiOrb";
+import { I18nKey, resolveUiLang, t } from "./i18n";
 
 type ViewTab = "home" | "attention" | "meeting" | "settings";
-type SettingsSubTab = "general" | "templates" | "routines";
+type SettingsSubTab = "general" | "privacy" | "mcp" | "templates" | "routines";
 type ThemeMode = "system" | "light" | "dark";
+
+const DETECT_APP_CHOICES = [
+  "Zoom",
+  "Google Meet",
+  "Microsoft Teams",
+  "Slack",
+  "Discord",
+  "Lark",
+  "Webex",
+  "FaceTime",
+] as const;
 
 const SPEAKER_COLORS = [
   "#2563eb",
@@ -95,7 +114,10 @@ export default function App() {
   const [askResult, setAskResult] = useState<AskResult | null>(null);
 
   // Attention & Follow-up draft state
-  const [levelTab, setLevelTab] = useState<"high" | "medium" | "low">("high");
+  const [levelTab, setLevelTab] = useState<"all" | "high" | "medium" | "low">("all");
+  const [actionStatusFilter, setActionStatusFilter] = useState<"open" | "done" | "all">("open");
+  const [actionOwnerFilter, setActionOwnerFilter] = useState<string>("");
+  const [actionSearch, setActionSearch] = useState<string>("");
   const [draftTarget, setDraftTarget] = useState<ActionItemRow | null>(null);
   const [draft, setDraft] = useState<DraftResult | null>(null);
   const [drafting, setDrafting] = useState(false);
@@ -117,12 +139,19 @@ export default function App() {
   const [probeMsg, setProbeMsg] = useState<string | null>(null);
   const [downloadingModelId, setDownloadingModelId] = useState<string | null>(null);
 
-  // Templates & routines state
+  // Templates, routines, schedule, privacy/vocab, MCP & onboarding state
   const [templates, setTemplates] = useState<SummaryTemplate[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
   const [tplDraft, setTplDraft] = useState<SummaryTemplate | null>(null);
   const [routines, setRoutines] = useState<RoutineRule[]>([]);
   const [routineDraft, setRoutineDraft] = useState<RoutineRule | null>(null);
+  const [scheduleEvents, setScheduleEvents] = useState<CalendarEvent[]>([]);
+  const [secretsText, setSecretsText] = useState<string>("");
+  const [vocabularyText, setVocabularyText] = useState<string>("");
+  const [savingSecrets, setSavingSecrets] = useState(false);
+  const [savingVocab, setSavingVocab] = useState(false);
+  const [mcpConfig, setMcpConfig] = useState<McpConfigPayload | null>(null);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
 
   // Inline speaker rename state
   const [editingSpeaker, setEditingSpeaker] = useState<{
@@ -165,18 +194,27 @@ export default function App() {
     return () => mq.removeEventListener("change", apply);
   }, [theme]);
 
-  const refreshLibrary = async () => {
-    const [m, a, s, mods, plat, sysHealth, rec, tpls, rts] = await Promise.all([
-      api.listMeetings(),
-      api.listAttention(),
-      api.getSettings(),
-      api.getModelsStatus(),
-      api.getPlatformInfo(),
-      api.getSystemHealth(),
-      api.recordingStatus(),
-      api.listTemplates(),
-      api.listRoutines(),
-    ]);
+  const uiLang = resolveUiLang(settings?.ui_language);
+  const tr = (key: I18nKey, vars?: Record<string, string | number>) => t(uiLang, key, vars);
+
+  const refreshLibrary = async (includeDoneOverride?: boolean) => {
+    const includeDone = includeDoneOverride ?? actionStatusFilter !== "open";
+    const [m, a, s, mods, plat, sysHealth, rec, tpls, rts, secTxt, vocTxt, mcp, sched] =
+      await Promise.all([
+        api.listMeetings(),
+        api.listAttention(includeDone),
+        api.getSettings(),
+        api.getModelsStatus(),
+        api.getPlatformInfo(),
+        api.getSystemHealth(),
+        api.recordingStatus(),
+        api.listTemplates(),
+        api.listRoutines(),
+        api.getSecretsText(),
+        api.getVocabularyText(),
+        api.getMcpConfig(),
+        api.listUpcomingSchedule(),
+      ]);
     setMeetings(m);
     setAttention(a);
     setSettings(s);
@@ -186,11 +224,23 @@ export default function App() {
     setRecStatus(rec);
     setTemplates(tpls);
     setRoutines(rts);
+    setSecretsText(secTxt);
+    setVocabularyText(vocTxt);
+    setMcpConfig(mcp);
+    setScheduleEvents(sched);
   };
 
   useEffect(() => {
     void refreshLibrary();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  useEffect(() => {
+    void api
+      .listAttention(actionStatusFilter !== "open")
+      .then(setAttention)
+      .catch(() => {});
+  }, [actionStatusFilter]);
 
   useEffect(() => {
     if (!recStatus.recording) return;
@@ -290,7 +340,7 @@ export default function App() {
 
   const handleToggleDone = async (item: ActionItemRow) => {
     await api.toggleActionDone(item.meeting_id, item.id, !item.done);
-    setAttention(await api.listAttention());
+    setAttention(await api.listAttention(actionStatusFilter !== "open"));
     if (detail && detail.row.id === item.meeting_id) {
       setDetail(await api.getMeetingDetail(item.meeting_id));
     }
@@ -310,58 +360,70 @@ export default function App() {
     return `${mm}:${ss}`;
   };
 
-  const handleToggleRecording = async () => {
-    if (recBusy) return;
+  const handleStartRecording = async (title?: string) => {
+    if (recBusy || recStatus.recording || transcribing) return;
     setRecBusy(true);
     try {
-      if (recStatus.recording) {
-        const sessionId = await api.stopRecording();
-        setRecStatus({
-          recording: false,
-          session_id: null,
-          elapsed_secs: 0,
-          mic_level: 0,
-          system_level: 0,
-          system_audio_active: false,
-          system_audio_note: null,
-        });
-        const hasWhisper = models.some((m) => m.group === "whisper" && m.installed);
-        if (hasWhisper) {
-          setTranscribing(true);
-          setNotice(`Stopped recording (${sessionId}). Transcribing…`);
-          try {
-            await api.transcribeMeeting(sessionId);
-            await refreshLibrary();
-            await openMeeting(sessionId);
-            setNotice(`Transcribed ${sessionId}`);
-          } catch (e) {
-            await refreshLibrary();
-            setNotice(`Recording saved (${sessionId}), transcription failed: ${String(e)}`);
-          } finally {
-            setTranscribing(false);
-          }
-        } else {
+      const sessionId = await api.startRecording(title, "tim");
+      const status = await api.recordingStatus();
+      setRecStatus(
+        status.recording
+          ? status
+          : {
+              recording: true,
+              session_id: sessionId,
+              elapsed_secs: 0,
+              mic_level: 0,
+              system_level: 0,
+              system_audio_active: false,
+              system_audio_note: null,
+            }
+      );
+      setNotice(`Recording started (${sessionId})`);
+      setTimeout(() => setNotice(null), 2500);
+    } catch (e) {
+      setNotice(String(e));
+    } finally {
+      setRecBusy(false);
+    }
+  };
+
+  const handleToggleRecording = async () => {
+    if (recBusy) return;
+    if (!recStatus.recording) {
+      await handleStartRecording();
+      return;
+    }
+    setRecBusy(true);
+    try {
+      const sessionId = await api.stopRecording();
+      setRecStatus({
+        recording: false,
+        session_id: null,
+        elapsed_secs: 0,
+        mic_level: 0,
+        system_level: 0,
+        system_audio_active: false,
+        system_audio_note: null,
+      });
+      const hasWhisper = models.some((m) => m.group === "whisper" && m.installed);
+      if (hasWhisper) {
+        setTranscribing(true);
+        setNotice(`Stopped recording (${sessionId}). Transcribing…`);
+        try {
+          await api.transcribeMeeting(sessionId);
           await refreshLibrary();
-          setNotice(`Recording saved (${sessionId}). Download a Whisper model in Settings to transcribe.`);
+          await openMeeting(sessionId);
+          setNotice(`Transcribed ${sessionId}`);
+        } catch (e) {
+          await refreshLibrary();
+          setNotice(`Recording saved (${sessionId}), transcription failed: ${String(e)}`);
+        } finally {
+          setTranscribing(false);
         }
       } else {
-        const sessionId = await api.startRecording();
-        const status = await api.recordingStatus();
-        setRecStatus(
-          status.recording
-            ? status
-            : {
-                recording: true,
-                session_id: sessionId,
-                elapsed_secs: 0,
-                mic_level: 0,
-                system_level: 0,
-                system_audio_active: false,
-                system_audio_note: null,
-              }
-        );
-        setNotice(`Recording started (${sessionId})`);
-        setTimeout(() => setNotice(null), 2500);
+        await refreshLibrary();
+        setNotice(`Recording saved (${sessionId}). Download a Whisper model in Settings to transcribe.`);
       }
     } catch (e) {
       setNotice(String(e));
@@ -544,9 +606,9 @@ export default function App() {
     const today = new Date().toISOString().slice(0, 10);
     const yesterday = new Date(Date.now() - 86400_000).toISOString().slice(0, 10);
     const groups: { label: string; items: MeetingRow[] }[] = [
-      { label: "Today", items: [] },
-      { label: "Yesterday", items: [] },
-      { label: "Earlier", items: [] },
+      { label: tr("group.today"), items: [] },
+      { label: tr("group.yesterday"), items: [] },
+      { label: tr("group.earlier"), items: [] },
     ];
     for (const m of meetings) {
       const d = m.date.slice(0, 10);
@@ -555,11 +617,52 @@ export default function App() {
       else groups[2].items.push(m);
     }
     return groups.filter((g) => g.items.length > 0);
-  }, [meetings]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [meetings, uiLang]);
+
+  const openAttentionCount = useMemo(
+    () => attention.filter((a) => !a.done).length,
+    [attention]
+  );
+
+  const ownerOptions = useMemo(() => {
+    const set = new Set<string>();
+    let hasUnassigned = false;
+    for (const item of attention) {
+      const owner = item.owner?.trim();
+      if (owner) set.add(owner);
+      else hasUnassigned = true;
+    }
+    return {
+      owners: Array.from(set).sort((a, b) => a.localeCompare(b)),
+      hasUnassigned,
+    };
+  }, [attention]);
+
+  const filteredAttention = useMemo(() => {
+    const q = actionSearch.trim().toLowerCase();
+    return attention.filter((item) => {
+      if (actionStatusFilter === "open" && item.done) return false;
+      if (actionStatusFilter === "done" && !item.done) return false;
+      if (actionOwnerFilter === "__unassigned__") {
+        if (item.owner && item.owner.trim() !== "") return false;
+      } else if (actionOwnerFilter) {
+        if ((item.owner ?? "").trim() !== actionOwnerFilter) return false;
+      }
+      if (q) {
+        const hay = `${item.title} ${item.description} ${item.meeting} ${item.owner ?? ""} ${item.quote}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [attention, actionStatusFilter, actionOwnerFilter, actionSearch]);
 
   const attentionByLevel = useMemo(
-    () => attention.filter((a) => a.level === levelTab),
-    [attention, levelTab]
+    () =>
+      levelTab === "all"
+        ? filteredAttention
+        : filteredAttention.filter((a) => a.level === levelTab),
+    [filteredAttention, levelTab]
   );
 
   const speakerLanes = useMemo(() => {
@@ -632,6 +735,73 @@ export default function App() {
     return { totalDuration: maxEnd, speakers, blocks };
   }, [detail]);
 
+  const saveSettingsObj = async (next: Settings, toast?: string) => {
+    try {
+      const saved = await api.updateSettings(next);
+      setSettings(saved);
+      const [h, sched] = await Promise.all([
+        api.getSystemHealth(),
+        api.listUpcomingSchedule(),
+      ]);
+      setHealth(h);
+      setScheduleEvents(sched);
+      setNotice(toast ?? "Settings saved");
+      setTimeout(() => setNotice(null), 2200);
+    } catch (e) {
+      setNotice(String(e));
+    }
+  };
+
+  const handleCompleteOnboarding = async () => {
+    if (!settings) return;
+    setOnboardingDismissed(true);
+    await saveSettingsObj({ ...settings, detect_confirmed: true });
+  };
+
+  const handleSaveSecrets = async () => {
+    if (savingSecrets) return;
+    setSavingSecrets(true);
+    try {
+      await api.saveSecretsText(secretsText);
+      setNotice("Saved secrets.txt");
+      setTimeout(() => setNotice(null), 2200);
+    } catch (e) {
+      setNotice(String(e));
+    } finally {
+      setSavingSecrets(false);
+    }
+  };
+
+  const handleSaveVocabulary = async () => {
+    if (savingVocab) return;
+    setSavingVocab(true);
+    try {
+      await api.saveVocabularyText(vocabularyText);
+      setNotice("Saved vocabulary.txt");
+      setTimeout(() => setNotice(null), 2200);
+    } catch (e) {
+      setNotice(String(e));
+    } finally {
+      setSavingVocab(false);
+    }
+  };
+
+  const handleCopyMcpJson = async () => {
+    if (!mcpConfig) return;
+    await navigator.clipboard.writeText(JSON.stringify(mcpConfig, null, 2));
+    setNotice(tr("mcp.copied"));
+    setTimeout(() => setNotice(null), 2400);
+  };
+
+  const toggleDetectApp = (appName: string) => {
+    if (!settings) return;
+    const exists = settings.detect_apps.includes(appName);
+    const detect_apps = exists
+      ? settings.detect_apps.filter((a) => a !== appName)
+      : [...settings.detect_apps, appName];
+    setSettings({ ...settings, detect_apps });
+  };
+
   const orbState: OrbState = recStatus.recording
     ? "listening"
     : asking || drafting || summarizing || transcribing
@@ -673,12 +843,12 @@ export default function App() {
 
         <div className="sidebar-body">
           <nav className="icon-rail">
-            <button className={`rail-btn ${tab === "home" ? "active" : ""}`} onClick={() => setTab("home")} title="Home & Ask AI">
+            <button className={`rail-btn ${tab === "home" ? "active" : ""}`} onClick={() => setTab("home")} title={tr("nav.home")}>
               <Sparkles size={17} />
             </button>
-            <button className={`rail-btn ${tab === "attention" ? "active" : ""}`} onClick={() => setTab("attention")} title="Needs Attention">
+            <button className={`rail-btn ${tab === "attention" ? "active" : ""}`} onClick={() => setTab("attention")} title={tr("nav.attention")}>
               <Lightbulb size={17} />
-              {attention.length > 0 && <span className="rail-badge">{attention.length}</span>}
+              {openAttentionCount > 0 && <span className="rail-badge">{openAttentionCount}</span>}
             </button>
             <button
               className={`rail-btn ${tab === "meeting" ? "active" : ""}`}
@@ -686,12 +856,12 @@ export default function App() {
                 if (selectedId) setTab("meeting");
                 else if (meetings[0]) void openMeeting(meetings[0].id);
               }}
-              title="Meeting Detail"
+              title={tr("nav.meeting")}
             >
               <FileText size={17} />
             </button>
             <div style={{ flex: 1 }} />
-            <button className={`rail-btn ${tab === "settings" ? "active" : ""}`} onClick={() => setTab("settings")} title="Settings">
+            <button className={`rail-btn ${tab === "settings" ? "active" : ""}`} onClick={() => setTab("settings")} title={tr("nav.settings")}>
               <SettingsIcon size={17} />
             </button>
           </nav>
@@ -709,13 +879,13 @@ export default function App() {
             >
               {recStatus.recording ? (
                 <>
-                  <Square size={13} /> Stop · {formatDuration(recStatus.elapsed_secs)}
+                  <Square size={13} /> {tr("action.stop")} · {formatDuration(recStatus.elapsed_secs)}
                 </>
               ) : transcribing ? (
-                "Transcribing…"
+                tr("action.transcribing")
               ) : (
                 <>
-                  <Mic size={13} /> Record
+                  <Mic size={13} /> {tr("action.record")}
                 </>
               )}
             </button>
@@ -726,26 +896,26 @@ export default function App() {
               disabled={importing || transcribing}
               onClick={() => setImportOpen(true)}
             >
-              <Upload size={13} /> Import WAV
+              <Upload size={13} /> {tr("action.import_wav")}
             </button>
 
             {recStatus.recording && (
               <div className="glass-card" style={{ padding: "8px 10px", display: "flex", flexDirection: "column", gap: 6 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 11 }}>
                   <span className="pill" title={recStatus.system_audio_note ?? undefined}>
-                    {recStatus.system_audio_active ? "Dual-Stream" : "Mic Only"}
+                    {recStatus.system_audio_active ? tr("rec.dual_stream") : tr("rec.mic_only")}
                   </span>
                   <span style={{ color: "var(--text-2)" }}>{formatDuration(recStatus.elapsed_secs)}</span>
                 </div>
                 <div className="level-row" style={{ gridTemplateColumns: "34px 1fr 28px" }}>
-                  <span>Mic</span>
+                  <span>{tr("rec.mic")}</span>
                   <div className="level-track">
                     <div className="level-fill" style={{ width: `${levelPct(recStatus.mic_level)}%` }} />
                   </div>
                   <span>{levelPct(recStatus.mic_level)}%</span>
                 </div>
                 <div className="level-row" style={{ gridTemplateColumns: "34px 1fr 28px" }}>
-                  <span>Sys</span>
+                  <span>{tr("rec.sys")}</span>
                   <div className="level-track">
                     <div className="level-fill system" style={{ width: `${levelPct(recStatus.system_level)}%` }} />
                   </div>
@@ -757,7 +927,7 @@ export default function App() {
             <div className="search-box">
               <Search size={13} color="var(--text-2)" />
               <input
-                placeholder="Search transcripts (FTS5)…"
+                placeholder={tr("search.placeholder")}
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
               />
@@ -766,7 +936,7 @@ export default function App() {
             <div className="history-list">
               {searchQuery.trim() ? (
                 searchHits.length === 0 ? (
-                  <div style={{ fontSize: 12, color: "var(--text-2)", padding: 8 }}>No matches found.</div>
+                  <div style={{ fontSize: 12, color: "var(--text-2)", padding: 8 }}>{tr("search.no_matches")}</div>
                 ) : (
                   searchHits.map((h, i) => (
                     <button key={i} className="meeting-row" onClick={() => void openMeeting(h.meeting_id)}>
@@ -779,7 +949,7 @@ export default function App() {
                 )
               ) : groupedMeetings.length === 0 ? (
                 <div style={{ fontSize: 12, color: "var(--text-2)", padding: 8 }}>
-                  No recorded meetings yet.
+                  {tr("meetings.empty")}
                 </div>
               ) : (
                 groupedMeetings.map((g) => (
@@ -819,36 +989,39 @@ export default function App() {
               <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, paddingTop: 12 }}>
                 <AiOrb state={orbState} size={82} level={recStatus.recording ? recStatus.mic_level : 0} />
                 <h1 style={{ margin: 0, fontSize: 24, fontWeight: 700 }}>
-                  Welcome back{settings?.user_name ? `, ${settings.user_name}` : ""}
+                  {tr("home.welcome")}{settings?.user_name ? `, ${settings.user_name}` : ""}
                 </h1>
                 <p style={{ margin: 0, fontSize: 13.5, color: "var(--text-2)" }}>
-                  {meetings.length} recorded meetings · {attention.length} open action items ·{" "}
-                  {platform ? `${platform.backend_name} (${platform.os})` : "Pure Rust core"}
+                  {tr("home.stats", {
+                    meetings: meetings.length,
+                    actions: openAttentionCount,
+                    backend: platform ? `${platform.backend_name} (${platform.os})` : "Pure Rust core",
+                  })}
                 </p>
                 {recStatus.recording && (
                   <div className="glass-card level-meter-card">
                     <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
-                      <strong style={{ fontSize: 12.5 }}>Live Audio Capture</strong>
+                      <strong style={{ fontSize: 12.5 }}>{tr("rec.live_capture")}</strong>
                       <span
                         className={`pill ${recStatus.system_audio_active ? "" : "pill-medium"}`}
                         title={recStatus.system_audio_note ?? undefined}
                       >
-                        {recStatus.system_audio_active ? "System Audio Active" : "System Loopback Unavailable (Mic Only)"}
+                        {recStatus.system_audio_active ? tr("rec.sys_active") : tr("rec.sys_unavailable")}
                       </span>
                     </div>
                     <div className="level-row">
-                      <span>Mic</span>
+                      <span>{tr("rec.mic")}</span>
                       <div className="level-track">
                         <div className="level-fill" style={{ width: `${levelPct(recStatus.mic_level)}%` }} />
                       </div>
                       <span>{levelPct(recStatus.mic_level)}%</span>
                     </div>
                     <div className="level-row">
-                      <span>System</span>
+                      <span>{tr("rec.system")}</span>
                       <div className="level-track">
                         <div className="level-fill system" style={{ width: `${levelPct(recStatus.system_level)}%` }} />
                       </div>
-                      <span>{recStatus.system_audio_active ? `${levelPct(recStatus.system_level)}%` : "Off"}</span>
+                      <span>{recStatus.system_audio_active ? `${levelPct(recStatus.system_level)}%` : tr("rec.off")}</span>
                     </div>
                     {recStatus.system_audio_note && (
                       <span style={{ fontSize: 11, color: "var(--text-2)" }}>{recStatus.system_audio_note}</span>
@@ -867,33 +1040,160 @@ export default function App() {
                   >
                     {recStatus.recording ? (
                       <>
-                        <Square size={14} /> Stop Recording ({formatDuration(recStatus.elapsed_secs)})
+                        <Square size={14} /> {tr("action.stop_recording")} ({formatDuration(recStatus.elapsed_secs)})
                       </>
                     ) : transcribing ? (
-                      "Transcribing…"
+                      tr("action.transcribing")
                     ) : (
                       <>
-                        <Mic size={14} /> Start Recording
+                        <Mic size={14} /> {tr("action.start_recording")}
                       </>
                     )}
                   </button>
                   <button className="btn" onClick={() => setTab("attention")}>
-                    <Lightbulb size={14} /> Needs my attention ({attention.length})
+                    <Lightbulb size={14} /> {tr("home.needs_attention", { count: openAttentionCount })}
                   </button>
-                  <button className="btn" onClick={() => void handleAsk("Summarize key decisions from this week")}>
-                    Summarize this week
+                  <button className="btn" onClick={() => void handleAsk(tr("home.prompt_summarize_week"))}>
+                    {tr("home.summarize_week")}
                   </button>
-                  <button className="btn" onClick={() => void handleAsk("What open commitments do I have?")}>
-                    Find my commitments
+                  <button className="btn" onClick={() => void handleAsk(tr("home.prompt_find_commitments"))}>
+                    {tr("home.find_commitments")}
                   </button>
                 </div>
               </div>
+
+              {settings &&
+                health &&
+                !onboardingDismissed &&
+                (health.installed_whisper_models === 0 || !settings.detect_confirmed) && (
+                  <div className="glass-card onboarding-card">
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                      <div>
+                        <strong style={{ fontSize: 14.5 }}>{tr("onboarding.title")}</strong>
+                        <div style={{ fontSize: 12, color: "var(--text-2)" }}>{tr("onboarding.subtitle")}</div>
+                      </div>
+                      <button className="btn btn-primary" onClick={() => void handleCompleteOnboarding()}>
+                        <CheckCircle2 size={13} /> {tr("onboarding.dismiss")}
+                      </button>
+                    </div>
+                    <div className="onboarding-steps">
+                      <div className="onboarding-step">
+                        <div>
+                          <div style={{ fontWeight: 600 }}>{tr("onboarding.step1_title")}</div>
+                          <div style={{ fontSize: 11.5, color: "var(--text-2)", marginTop: 4 }}>
+                            {tr("onboarding.step1_desc", { count: health.installed_whisper_models })}
+                          </div>
+                        </div>
+                        {health.installed_whisper_models > 0 ? (
+                          <span className="pill" style={{ width: "fit-content" }}>
+                            <Check size={11} /> {tr("onboarding.step1_done")}
+                          </span>
+                        ) : (
+                          <button
+                            className="btn"
+                            disabled={downloadingModelId !== null}
+                            onClick={() => void handleDownloadModel("ggml-base")}
+                          >
+                            <Download size={12} />{" "}
+                            {downloadingModelId === "ggml-base"
+                              ? tr("onboarding.downloading")
+                              : tr("onboarding.download_base")}
+                          </button>
+                        )}
+                      </div>
+                      <div className="onboarding-step">
+                        <div>
+                          <div style={{ fontWeight: 600 }}>{tr("onboarding.step2_title")}</div>
+                          <div style={{ fontSize: 11.5, color: "var(--text-2)", marginTop: 4 }}>
+                            {tr("onboarding.step2_desc", {
+                              engine: settings.summary_engine,
+                              model: settings.openai_model,
+                            })}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            className="btn"
+                            onClick={async () => {
+                              const res = await api.probeEngine();
+                              setProbeMsg(`${res.state}: ${res.detail}`);
+                              setNotice(`${res.state}: ${res.detail}`);
+                              setTimeout(() => setNotice(null), 3000);
+                            }}
+                          >
+                            {tr("onboarding.test_connection")}
+                          </button>
+                          <button
+                            className="btn"
+                            onClick={() => {
+                              setTab("settings");
+                              setSettingsTab("general");
+                            }}
+                          >
+                            {tr("onboarding.open_settings")}
+                          </button>
+                        </div>
+                      </div>
+                      <div className="onboarding-step">
+                        <div>
+                          <div style={{ fontWeight: 600 }}>{tr("onboarding.step3_title")}</div>
+                          <div style={{ fontSize: 11.5, color: "var(--text-2)", marginTop: 4 }}>
+                            {tr("onboarding.step3_desc", { count: settings.detect_apps.length })}
+                          </div>
+                        </div>
+                        <button
+                          className="btn"
+                          onClick={() => {
+                            setTab("settings");
+                            setSettingsTab("general");
+                          }}
+                        >
+                          {tr("onboarding.open_settings")}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+              {settings?.calendar_ics_path?.trim() && scheduleEvents.length > 0 && (
+                <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13.5 }}>
+                      <Calendar size={15} color="var(--accent)" /> {tr("schedule.title")}
+                    </span>
+                    <span style={{ fontSize: 11.5, color: "var(--text-2)" }}>{tr("schedule.subtitle")}</span>
+                  </div>
+                  {scheduleEvents.map((ev) => (
+                    <div key={ev.uid} className="schedule-row">
+                      <div style={{ display: "flex", flexDirection: "column", gap: 3, minWidth: 0, flex: 1 }}>
+                        <strong style={{ fontSize: 13 }}>{ev.title}</strong>
+                        <span style={{ fontSize: 11.5, color: "var(--text-2)" }}>
+                          {ev.start_display}
+                          {ev.location ? ` · ${ev.location}` : ""}
+                        </span>
+                        {ev.attendees.length > 0 && (
+                          <span style={{ fontSize: 11, color: "var(--text-2)" }}>
+                            {tr("schedule.attendees", { list: ev.attendees.slice(0, 4).join(", ") })}
+                          </span>
+                        )}
+                      </div>
+                      <button
+                        className="btn btn-primary"
+                        disabled={recBusy || recStatus.recording || transcribing}
+                        onClick={() => void handleStartRecording(ev.title)}
+                      >
+                        <Mic size={12} /> {tr("schedule.record_with_title")}
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
 
               <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <textarea
                   rows={2}
                   className="input-field"
-                  placeholder="Ask anything about your meetings (powered by FTS5 + your chosen AI engine)…"
+                  placeholder={tr("home.ask_placeholder")}
                   value={question}
                   onChange={(e) => setQuestion(e.target.value)}
                   onKeyDown={(e) => {
@@ -905,10 +1205,13 @@ export default function App() {
                 />
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
                   <span style={{ fontSize: 11.5, color: "var(--text-2)" }}>
-                    Engine: <strong>{settings?.summary_engine}</strong> ({settings?.openai_model}) · off-record lines never sent
+                    {tr("home.engine_meta", {
+                      engine: settings?.summary_engine ?? "openai_compat",
+                      model: settings?.openai_model ?? "llama3.1",
+                    })}
                   </span>
                   <button className="btn btn-primary" disabled={asking} onClick={() => void handleAsk()}>
-                    <Send size={13} /> {asking ? "Thinking…" : "Ask"}
+                    <Send size={13} /> {asking ? tr("home.thinking") : tr("home.ask")}
                   </button>
                 </div>
                 {askResult && (
@@ -941,46 +1244,104 @@ export default function App() {
                 <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
                   <AiOrb state={drafting ? "thinking" : "idle"} size={38} />
                   <div>
-                    <h2 style={{ margin: 0, fontSize: 20 }}>Needs Attention</h2>
+                    <h2 style={{ margin: 0, fontSize: 20 }}>{tr("attention.title")}</h2>
                     <span style={{ fontSize: 12.5, color: "var(--text-2)" }}>
-                      Open action items triaged across recent meetings
+                      {tr("attention.subtitle")}
                     </span>
                   </div>
                 </div>
-                <div style={{ display: "flex", gap: 8 }}>
-                  {(["high", "medium", "low"] as const).map((lvl) => (
+                <div className="filter-bar">
+                  <div className="subtab-bar">
+                    {(
+                      [
+                        ["open", tr("attention.status_open")],
+                        ["done", tr("attention.status_done")],
+                        ["all", tr("attention.status_all")],
+                      ] as ["open" | "done" | "all", string][]
+                    ).map(([statusKey, label]) => (
+                      <button
+                        key={statusKey}
+                        className={`btn ${actionStatusFilter === statusKey ? "btn-primary" : ""}`}
+                        onClick={() => setActionStatusFilter(statusKey)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <select
+                    className="input-field"
+                    style={{ width: "auto", minWidth: 150 }}
+                    aria-label={tr("attention.all_owners")}
+                    value={actionOwnerFilter}
+                    onChange={(e) => setActionOwnerFilter(e.target.value)}
+                  >
+                    <option value="">{tr("attention.all_owners")}</option>
+                    {ownerOptions.owners.map((owner) => (
+                      <option key={owner} value={owner}>
+                        {owner}
+                      </option>
+                    ))}
+                    {ownerOptions.hasUnassigned && (
+                      <option value="__unassigned__">{tr("attention.unassigned")}</option>
+                    )}
+                  </select>
+                  <div className="search-box" style={{ flex: 1, minWidth: 190 }}>
+                    <Search size={13} color="var(--text-2)" />
+                    <input
+                      placeholder={tr("attention.search_placeholder")}
+                      value={actionSearch}
+                      onChange={(e) => setActionSearch(e.target.value)}
+                    />
+                  </div>
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {(["all", "high", "medium", "low"] as const).map((lvl) => (
                     <button
                       key={lvl}
                       className={`btn ${levelTab === lvl ? "btn-primary" : ""}`}
                       onClick={() => setLevelTab(lvl)}
                     >
-                      {lvl.toUpperCase()} ({attention.filter((a) => a.level === lvl).length})
+                      {lvl === "all" ? tr("attention.priority_all") : lvl.toUpperCase()} (
+                      {lvl === "all"
+                        ? filteredAttention.length
+                        : filteredAttention.filter((a) => a.level === lvl).length}
+                      )
                     </button>
                   ))}
                 </div>
                 {attentionByLevel.length === 0 ? (
                   <div className="glass-card" style={{ color: "var(--text-2)", fontSize: 13 }}>
-                    No {levelTab}-priority open items.
+                    {tr("attention.empty")}
                   </div>
                 ) : (
                   attentionByLevel.map((item) => (
-                    <div key={`${item.meeting_id}-${item.id}`} className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <strong>{item.title}</strong>
-                        <span className={`pill pill-${item.level}`}>{item.level}</span>
+                    <div
+                      key={`${item.meeting_id}-${item.id}`}
+                      className={`glass-card ${item.done ? "item-done" : ""}`}
+                      style={{ display: "flex", flexDirection: "column", gap: 8 }}
+                    >
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <strong style={{ textDecoration: item.done ? "line-through" : undefined }}>
+                          {item.title}
+                        </strong>
+                        <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                          {item.done && <span className="pill pill-low">{tr("attention.done_badge")}</span>}
+                          <span className={`pill pill-${item.level}`}>{item.level}</span>
+                        </div>
                       </div>
                       <div style={{ fontSize: 12, color: "var(--text-2)" }}>
-                        {item.owner ?? "Unassigned"} · {item.meeting} ({item.date}) {item.due ? `· due ${item.due}` : ""}
+                        {item.owner ?? tr("attention.unassigned")} · {item.meeting} ({item.date}){" "}
+                        {item.due ? `· ${tr("attention.due", { date: item.due })}` : ""}
                       </div>
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                         <button className="btn btn-primary" onClick={() => void handleDraft(item)}>
-                          Draft follow-up
+                          {tr("attention.draft_followup")}
                         </button>
                         <button className="btn" onClick={() => void handleToggleDone(item)}>
-                          <Check size={13} /> Mark done
+                          <Check size={13} /> {item.done ? tr("attention.reopen") : tr("attention.mark_done")}
                         </button>
                         <button className="btn" onClick={() => void openMeeting(item.meeting_id)}>
-                          Open meeting
+                          {tr("attention.open_meeting")}
                         </button>
                       </div>
                     </div>
@@ -991,16 +1352,19 @@ export default function App() {
               {draftTarget && (
                 <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10, height: "fit-content" }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                    <strong>Follow-up Draft</strong>
-                    <button className="btn" onClick={() => { setDraftTarget(null); setDraft(null); }}>Close</button>
+                    <strong>{tr("attention.draft_title")}</strong>
+                    <button className="btn" onClick={() => { setDraftTarget(null); setDraft(null); }}>{tr("attention.close")}</button>
                   </div>
                   <span style={{ fontSize: 12, color: "var(--text-2)" }}>
-                    For: {draftTarget.owner ?? "Teammate"} · {draftTarget.title}
+                    {tr("attention.for", {
+                      owner: draftTarget.owner ?? tr("attention.teammate"),
+                      title: draftTarget.title,
+                    })}
                   </span>
                   <textarea
                     rows={5}
                     className="input-field"
-                    value={drafting ? "Drafting message…" : draft?.ok ? draft.message : draft?.error ?? ""}
+                    value={drafting ? tr("attention.drafting") : draft?.ok ? draft.message : draft?.error ?? ""}
                     readOnly
                   />
                   <div style={{ display: "flex", gap: 8 }}>
@@ -1015,14 +1379,14 @@ export default function App() {
                         }
                       }}
                     >
-                      <Copy size={13} /> Copy
+                      <Copy size={13} /> {tr("attention.copy")}
                     </button>
                     <button className="btn" disabled={drafting} onClick={() => void handleDraft(draftTarget, true)}>
-                      <RefreshCw size={13} /> Rewrite
+                      <RefreshCw size={13} /> {tr("attention.rewrite")}
                     </button>
                   </div>
                   <span style={{ fontSize: 11, color: "var(--text-2)" }}>
-                    Messages are never sent automatically — copy and review before sending.
+                    {tr("attention.draft_note")}
                   </span>
                 </div>
               )}
@@ -1036,7 +1400,7 @@ export default function App() {
                   <h2 style={{ margin: 0, fontSize: 22 }}>{detail.row.title}</h2>
                   <span style={{ fontSize: 12.5, color: "var(--text-2)" }}>
                     {detail.row.date} · {detail.row.duration_min ?? "-"} min · {detail.row.app}
-                    {detail.attendees.length > 0 ? ` · Attendees: ${detail.attendees.join(", ")}` : ""}
+                    {detail.attendees.length > 0 ? ` · ${tr("meeting.attendees", { list: detail.attendees.join(", ") })}` : ""}
                   </span>
                 </div>
                 <div className="no-print" style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -1047,7 +1411,7 @@ export default function App() {
                     onChange={(e) => setSelectedTemplateId(e.target.value)}
                     disabled={summarizing}
                   >
-                    <option value="">Template: Auto (Routine / Default)</option>
+                    <option value="">{tr("meeting.template_auto")}</option>
                     {templates.map((tpl) => (
                       <option key={tpl.id} value={tpl.id}>
                         {tpl.name}{tpl.builtin ? "" : " (Custom)"}
@@ -1061,10 +1425,10 @@ export default function App() {
                   >
                     <Sparkles size={13} />{" "}
                     {summarizing
-                      ? "Summarizing…"
+                      ? tr("meeting.summarizing")
                       : detail.summary?.status === "ok"
-                        ? "Re-summarize"
-                        : "Summarize"}
+                        ? tr("meeting.resummarize")
+                        : tr("meeting.summarize")}
                   </button>
                   {routines.some((r) => r.enabled) && (
                     <button
@@ -1072,17 +1436,17 @@ export default function App() {
                       title="Run matching post-meeting routines for this meeting"
                       onClick={() => void handleRunRoutines()}
                     >
-                      <FolderOutput size={13} /> Run Routines
+                      <FolderOutput size={13} /> {tr("meeting.run_routines")}
                     </button>
                   )}
                   <button className="btn" onClick={() => void handleExport("md")}>
-                    <Download size={13} /> Copy MD
+                    <Download size={13} /> {tr("meeting.copy_md")}
                   </button>
                   <button className="btn" onClick={() => void handleExport("html")}>
-                    Copy HTML
+                    {tr("meeting.copy_html")}
                   </button>
                   <button className="btn" onClick={() => window.print()} title="Print or Save as PDF">
-                    <Printer size={13} /> Print / PDF
+                    <Printer size={13} /> {tr("meeting.print_pdf")}
                   </button>
                 </div>
               </div>
@@ -1091,10 +1455,10 @@ export default function App() {
                 <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 600 }}>
-                      <Users size={15} color="var(--accent)" /> Speaker Lanes
+                      <Users size={15} color="var(--accent)" /> {tr("meeting.speaker_lanes")}
                     </span>
                     <span className="no-print" style={{ fontSize: 11.5, color: "var(--text-2)" }}>
-                      Click any block to jump &amp; play · Click a speaker chip to rename
+                      {tr("meeting.speaker_lanes_hint")}
                     </span>
                   </div>
                   <div className="speaker-lanes-track" role="region" aria-label="Speaker timeline">
@@ -1183,7 +1547,7 @@ export default function App() {
                 <div className="glass-card audio-player-card">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 600 }}>
-                      <Volume2 size={15} color="var(--accent)" /> Session Audio
+                      <Volume2 size={15} color="var(--accent)" /> {tr("meeting.session_audio")}
                     </span>
                     <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                       {audioFiles.system_path && audioFiles.mic_path ? (
@@ -1198,7 +1562,7 @@ export default function App() {
                               setAudioTrack("system");
                             }}
                           >
-                            System Audio
+                            {tr("meeting.system_audio")}
                           </button>
                           <button
                             className={`btn ${audioTrack === "mic" ? "btn-primary" : ""}`}
@@ -1210,12 +1574,12 @@ export default function App() {
                               setAudioTrack("mic");
                             }}
                           >
-                            Microphone
+                            {tr("meeting.microphone")}
                           </button>
                         </>
                       ) : (
                         <span className="pill">
-                          {audioFiles.system_path ? "System Audio" : "Microphone"}
+                          {audioFiles.system_path ? tr("meeting.system_audio") : tr("meeting.microphone")}
                         </span>
                       )}
                     </div>
@@ -1239,7 +1603,7 @@ export default function App() {
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   {detail.chapters.length > 0 && (
                     <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                      <strong>Chapters</strong>
+                      <strong>{tr("meeting.chapters")}</strong>
                       {detail.chapters.map((ch) => (
                         <button
                           key={ch.index}
@@ -1268,13 +1632,13 @@ export default function App() {
 
                   {detail.summary?.status === "ok" && (
                     <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                      <strong>Summary</strong>
+                      <strong>{tr("meeting.summary")}</strong>
                       <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, lineHeight: 1.5 }}>
                         {detail.summary.summary.map((p, i) => <li key={i}>{p}</li>)}
                       </ul>
                       {detail.summary.decisions.length > 0 && (
                         <>
-                          <strong>Decisions</strong>
+                          <strong>{tr("meeting.decisions")}</strong>
                           <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13 }}>
                             {detail.summary.decisions.map((d, i) => <li key={i}>{d}</li>)}
                           </ul>
@@ -1285,7 +1649,7 @@ export default function App() {
                 </div>
 
                 <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  <strong>Transcript ({detail.lines.length} segments)</strong>
+                  <strong>{tr("meeting.transcript", { count: detail.lines.length })}</strong>
                   {detail.voice_suggestions.length > 0 && (
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
                       {detail.voice_suggestions.map((s) => (
@@ -1380,7 +1744,7 @@ export default function App() {
                                 setDetail(await api.getMeetingDetail(detail.row.id));
                               }}
                             >
-                              <EyeOff size={11} /> {l.off_record ? "Restore" : "Off record"}
+                              <EyeOff size={11} /> {l.off_record ? tr("meeting.restore") : tr("meeting.off_record")}
                             </button>
                           </div>
                           <div style={{ fontSize: 13, lineHeight: 1.45 }}>{l.text}</div>
@@ -1394,15 +1758,17 @@ export default function App() {
           )}
 
           {tab === "settings" && settings && (
-            <div style={{ maxWidth: 740, display: "flex", flexDirection: "column", gap: 14 }}>
+            <div style={{ maxWidth: 760, display: "flex", flexDirection: "column", gap: 14 }}>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
-                <h2 style={{ margin: 0, fontSize: 20 }}>Settings</h2>
+                <h2 style={{ margin: 0, fontSize: 20 }}>{tr("settings.title")}</h2>
                 <div className="subtab-bar">
                   {(
                     [
-                      ["general", "General"],
-                      ["templates", `Summary Templates (${templates.length})`],
-                      ["routines", `Post-Meeting Routines (${routines.length})`],
+                      ["general", tr("settings.tab_general")],
+                      ["privacy", tr("settings.tab_privacy")],
+                      ["mcp", tr("settings.tab_mcp")],
+                      ["templates", tr("settings.tab_templates", { count: templates.length })],
+                      ["routines", tr("settings.tab_routines", { count: routines.length })],
                     ] as [SettingsSubTab, string][]
                   ).map(([id, label]) => (
                     <button
@@ -1420,7 +1786,7 @@ export default function App() {
                 <>
 
               <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <strong>AI Summary Engine</strong>
+                <strong>{tr("settings.ai_engine")}</strong>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                   {[
                     ["openai_compat", "OpenAI / Ollama"],
@@ -1469,18 +1835,12 @@ export default function App() {
                     />
                   </>
                 )}
-                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                   <button
                     className="btn btn-primary"
-                    onClick={async () => {
-                      const saved = await api.updateSettings(settings);
-                      setSettings(saved);
-                      setHealth(await api.getSystemHealth());
-                      setNotice("Settings saved");
-                      setTimeout(() => setNotice(null), 2000);
-                    }}
+                    onClick={() => void saveSettingsObj(settings)}
                   >
-                    Save settings
+                    {tr("settings.save")}
                   </button>
                   <button
                     className="btn"
@@ -1489,17 +1849,29 @@ export default function App() {
                       setProbeMsg(`${res.state}: ${res.detail}`);
                     }}
                   >
-                    Test connection
+                    {tr("settings.test")}
                   </button>
                   {probeMsg && <span style={{ fontSize: 12, color: "var(--text-2)" }}>{probeMsg}</span>}
                 </div>
               </div>
 
               <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <strong>Languages & Privacy</strong>
+                <strong>{tr("settings.languages_privacy")}</strong>
                 <div className="grid-2">
                   <label style={{ fontSize: 12.5 }}>
-                    Transcript language (Whisper)
+                    {tr("settings.ui_language")}
+                    <select
+                      className="input-field"
+                      style={{ marginTop: 4 }}
+                      value={uiLang}
+                      onChange={(e) => setSettings({ ...settings, ui_language: e.target.value })}
+                    >
+                      <option value="en">English</option>
+                      <option value="id">Bahasa Indonesia</option>
+                    </select>
+                  </label>
+                  <label style={{ fontSize: 12.5 }}>
+                    {tr("settings.stt_language")}
                     <select
                       className="input-field"
                       style={{ marginTop: 4 }}
@@ -1516,7 +1888,7 @@ export default function App() {
                     </select>
                   </label>
                   <label style={{ fontSize: 12.5 }}>
-                    Summary language
+                    {tr("settings.summary_language")}
                     <select
                       className="input-field"
                       style={{ marginTop: 4 }}
@@ -1534,7 +1906,7 @@ export default function App() {
                     checked={settings.redact}
                     onChange={(e) => setSettings({ ...settings, redact: e.target.checked })}
                   />
-                  Mask sensitive data (emails, links, phone numbers, secret words) before sending to AI
+                  {tr("settings.redact_label")}
                 </label>
                 <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13 }}>
                   <input
@@ -1542,19 +1914,65 @@ export default function App() {
                     checked={Boolean(settings.voice_suggest)}
                     onChange={(e) => setSettings({ ...settings, voice_suggest: e.target.checked })}
                   />
-                  Opt-in local voiceprint speaker suggestions (biometrics stay 100% on-device)
+                  {tr("settings.voice_suggest_label")}
                 </label>
+                <div>
+                  <button className="btn btn-primary" onClick={() => void saveSettingsObj(settings)}>
+                    {tr("settings.save")}
+                  </button>
+                </div>
+              </div>
+
+              <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                <div>
+                  <strong>{tr("settings.detection_calendar")}</strong>
+                  <div style={{ fontSize: 12, color: "var(--text-2)" }}>{tr("settings.detection_desc")}</div>
+                </div>
+                <div className="app-check-grid">
+                  {DETECT_APP_CHOICES.map((appName) => (
+                    <label key={appName} className="app-check-item">
+                      <input
+                        type="checkbox"
+                        checked={settings.detect_apps.includes(appName)}
+                        onChange={() => toggleDetectApp(appName)}
+                      />
+                      <span>{appName}</span>
+                    </label>
+                  ))}
+                </div>
+                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
+                  {tr("settings.calendar_ics_path")}
+                  <input
+                    className="input-field"
+                    placeholder={tr("settings.calendar_ics_placeholder")}
+                    value={settings.calendar_ics_path ?? ""}
+                    onChange={(e) =>
+                      setSettings({
+                        ...settings,
+                        calendar_ics_path: e.target.value || null,
+                      })
+                    }
+                  />
+                </label>
+                <div>
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => void saveSettingsObj({ ...settings, detect_confirmed: true })}
+                  >
+                    {tr("settings.save")}
+                  </button>
+                </div>
               </div>
 
               <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong>System Health</strong>
+                  <strong>{tr("settings.system_health")}</strong>
                   <button
                     className="btn"
                     style={{ padding: "4px 10px", fontSize: 12 }}
                     onClick={async () => setHealth(await api.getSystemHealth())}
                   >
-                    <RefreshCw size={12} /> Refresh
+                    <RefreshCw size={12} /> {tr("settings.refresh")}
                   </button>
                 </div>
                 {health && (
@@ -1608,7 +2026,7 @@ export default function App() {
               </div>
 
               <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                <strong>Local Models & Audio Backend</strong>
+                <strong>{tr("settings.local_models")}</strong>
                 {platform && (
                   <div style={{ fontSize: 12.5, color: "var(--text-2)" }}>
                     Platform: <strong>{platform.os}</strong> · Audio backend: <strong>{platform.backend_name}</strong>
@@ -1621,7 +2039,7 @@ export default function App() {
                   >
                     <span>{m.name}</span>
                     <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                      <span className="pill">{m.installed ? "Installed" : "Not downloaded"}</span>
+                      <span className="pill">{m.installed ? tr("settings.installed") : tr("settings.not_downloaded")}</span>
                       {!m.installed && (
                         <button
                           className="btn"
@@ -1630,7 +2048,7 @@ export default function App() {
                           onClick={() => void handleDownloadModel(m.id)}
                         >
                           <Download size={12} />{" "}
-                          {downloadingModelId === m.id ? "Downloading…" : "Download"}
+                          {downloadingModelId === m.id ? tr("onboarding.downloading") : tr("settings.download")}
                         </button>
                       )}
                     </div>
@@ -1640,13 +2058,86 @@ export default function App() {
                 </>
               )}
 
+              {settingsTab === "privacy" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                  <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 14 }}>
+                      <Lock size={15} color="var(--accent)" /> {tr("privacy.secrets_title")}
+                    </span>
+                    <div style={{ fontSize: 12, color: "var(--text-2)" }}>{tr("privacy.secrets_desc")}</div>
+                    <textarea
+                      rows={6}
+                      className="input-field"
+                      style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12.5 }}
+                      placeholder={tr("privacy.secrets_placeholder")}
+                      value={secretsText}
+                      onChange={(e) => setSecretsText(e.target.value)}
+                    />
+                    <div>
+                      <button
+                        className="btn btn-primary"
+                        disabled={savingSecrets}
+                        onClick={() => void handleSaveSecrets()}
+                      >
+                        {tr("privacy.save_secrets")}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 14 }}>
+                      <BookOpen size={15} color="var(--accent)" /> {tr("privacy.vocab_title")}
+                    </span>
+                    <div style={{ fontSize: 12, color: "var(--text-2)" }}>{tr("privacy.vocab_desc")}</div>
+                    <textarea
+                      rows={6}
+                      className="input-field"
+                      style={{ fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12.5 }}
+                      placeholder={tr("privacy.vocab_placeholder")}
+                      value={vocabularyText}
+                      onChange={(e) => setVocabularyText(e.target.value)}
+                    />
+                    <div>
+                      <button
+                        className="btn btn-primary"
+                        disabled={savingVocab}
+                        onClick={() => void handleSaveVocabulary()}
+                      >
+                        {tr("privacy.save_vocab")}
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {settingsTab === "mcp" && (
+                <div className="glass-card" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 14 }}>
+                      <Terminal size={15} color="var(--accent)" /> {tr("mcp.title")}
+                    </span>
+                    <button
+                      className="btn btn-primary"
+                      disabled={!mcpConfig}
+                      onClick={() => void handleCopyMcpJson()}
+                    >
+                      <Copy size={13} /> {tr("mcp.copy_json")}
+                    </button>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-2)" }}>{tr("mcp.desc")}</div>
+                  <pre className="code-snippet">
+                    {mcpConfig ? JSON.stringify(mcpConfig, null, 2) : "{}"}
+                  </pre>
+                </div>
+              )}
+
               {settingsTab === "templates" && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   <div className="glass-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
                     <div>
-                      <strong>Summary Templates</strong>
+                      <strong>{tr("templates.title")}</strong>
                       <div style={{ fontSize: 12, color: "var(--text-2)" }}>
-                        Customize how meetings are summarized. Built-in templates can be cloned into custom ones.
+                        {tr("templates.desc")}
                       </div>
                     </div>
                     <button
@@ -1661,7 +2152,7 @@ export default function App() {
                         })
                       }
                     >
-                      <Plus size={13} /> New Template
+                      <Plus size={13} /> {tr("templates.new")}
                     </button>
                   </div>
 
@@ -1784,9 +2275,9 @@ export default function App() {
                 <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                   <div className="glass-card" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
                     <div>
-                      <strong>Post-Meeting Routines</strong>
+                      <strong>{tr("routines.title")}</strong>
                       <div style={{ fontSize: 12, color: "var(--text-2)" }}>
-                        Auto-select a summary template and export Markdown/HTML notes to Obsidian or a local folder after summarization.
+                        {tr("routines.desc")}
                       </div>
                     </div>
                     <button
@@ -1805,7 +2296,7 @@ export default function App() {
                         })
                       }
                     >
-                      <Plus size={13} /> New Routine
+                      <Plus size={13} /> {tr("routines.new")}
                     </button>
                   </div>
 
@@ -2000,7 +2491,7 @@ export default function App() {
         >
           <div className="modal-card" onClick={(e) => e.stopPropagation()}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <strong style={{ fontSize: 15 }}>Import WAV</strong>
+              <strong style={{ fontSize: 15 }}>{tr("modal.import_wav")}</strong>
               <button
                 className="btn"
                 style={{ padding: "4px 8px" }}
@@ -2011,7 +2502,7 @@ export default function App() {
               </button>
             </div>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
-              WAV file path
+              {tr("modal.wav_path")}
               <input
                 className="input-field"
                 placeholder="/path/to/recording.wav"
@@ -2021,7 +2512,7 @@ export default function App() {
               />
             </label>
             <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12.5 }}>
-              Title (optional)
+              {tr("modal.title_opt")}
               <input
                 className="input-field"
                 placeholder="Defaults to WAV filename"
@@ -2042,14 +2533,14 @@ export default function App() {
             </label>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
               <button className="btn" disabled={importing} onClick={() => setImportOpen(false)}>
-                Cancel
+                {tr("modal.cancel")}
               </button>
               <button
                 className="btn btn-primary"
                 disabled={importing || !importPath.trim()}
                 onClick={() => void handleImportWav()}
               >
-                <Upload size={13} /> {importing ? "Importing…" : "Import"}
+                <Upload size={13} /> {importing ? tr("modal.importing") : tr("modal.import")}
               </button>
             </div>
           </div>

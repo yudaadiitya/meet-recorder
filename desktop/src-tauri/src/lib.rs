@@ -11,12 +11,16 @@ use meetrec_core::audio::capture::{
     begin_session, finish_session, platform_capabilities, AudioCaptureBackend, CaptureCapabilities,
     DualStreamRecorder,
 };
+use meetrec_core::config_files::{
+    read_secrets_text, read_vocabulary_text, write_secrets_text, write_vocabulary_text,
+};
 use meetrec_core::doctor::{check_system_health, SystemHealth};
 use meetrec_core::export::{build_export, to_html, to_markdown};
 use meetrec_core::history::{
     action_items, chapters, fmt_ts, meeting_row, ActionItemRow, IndexedChapter, MeetingRow,
 };
 use meetrec_core::llm::{probe_openai_compat, EngineConfig};
+use meetrec_core::mcp::mcp_client_snippet;
 use meetrec_core::models::{catalog, download_model, models_status, ModelStatus};
 use meetrec_core::paths::default_state_dir;
 use meetrec_core::pipeline::{import_wav, process_session};
@@ -25,12 +29,13 @@ use meetrec_core::routines::{
     delete_routine as remove_routine, load_routines, match_routines, run_routines_for_meeting,
     upsert_routine, RoutineRule, RoutineRunReport,
 };
+use meetrec_core::schedule::{load_upcoming_schedule, CalendarEvent};
 use meetrec_core::search::{search_meetings, SearchHit};
 use meetrec_core::session::{
     load_meta, load_summary, save_summary, scan_meetings, Anchor, Annotations, SummaryDoc,
     TranscriptDoc,
 };
-use meetrec_core::settings::{load_settings, save_settings, Settings};
+use meetrec_core::settings::{find_tool, load_settings, save_settings, Settings};
 use meetrec_core::summarize::summarize_session_with_template;
 use meetrec_core::templates::{
     delete_template as remove_template, get_template, list_templates as core_list_templates,
@@ -646,6 +651,38 @@ fn get_system_health() -> SystemHealth {
     check_system_health(&dir, &settings)
 }
 
+#[tauri::command]
+fn get_secrets_text() -> String {
+    read_secrets_text(&state_dir())
+}
+
+#[tauri::command]
+fn save_secrets_text(content: String) -> Result<(), String> {
+    write_secrets_text(&state_dir(), &content).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_vocabulary_text() -> String {
+    read_vocabulary_text(&state_dir())
+}
+
+#[tauri::command]
+fn save_vocabulary_text(content: String) -> Result<(), String> {
+    write_vocabulary_text(&state_dir(), &content).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_mcp_config() -> serde_json::Value {
+    let resolved = find_tool("meetrec").unwrap_or_else(|| PathBuf::from("meetrec"));
+    mcp_client_snippet(&resolved)
+}
+
+#[tauri::command]
+fn list_upcoming_schedule(days: Option<i64>) -> Vec<CalendarEvent> {
+    let settings = load_settings(&state_dir());
+    load_upcoming_schedule(settings.calendar_ics_path.as_deref(), days.unwrap_or(7))
+}
+
 fn open_or_focus_main(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.show();
@@ -695,6 +732,12 @@ pub fn run() {
             save_routine,
             delete_routine,
             run_routines_cmd,
+            get_secrets_text,
+            save_secrets_text,
+            get_vocabulary_text,
+            save_vocabulary_text,
+            get_mcp_config,
+            list_upcoming_schedule,
         ])
         .setup(|app| {
             let show = MenuItem::with_id(app, "open", "Open MeetRecorder", true, None::<&str>)?;
@@ -777,5 +820,11 @@ pub fn invoke_handler_list() -> &'static [&'static str] {
         "save_routine",
         "delete_routine",
         "run_routines_cmd",
+        "get_secrets_text",
+        "save_secrets_text",
+        "get_vocabulary_text",
+        "save_vocabulary_text",
+        "get_mcp_config",
+        "list_upcoming_schedule",
     ]
 }

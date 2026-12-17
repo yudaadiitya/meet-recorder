@@ -40,16 +40,19 @@ static TOKEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\[?\b(EMAIL|LINK|NPWP|TELEPON|NOMOR|RAHASIA)_(\d+)\b\]?").unwrap());
 
 pub fn load_secret_words(state_dir: &Path) -> Vec<String> {
-    let path = state_dir.join(SECRET_WORDS_FILENAME);
-    let Ok(text) = fs::read_to_string(&path) else {
-        return Vec::new();
-    };
-    let mut words: Vec<String> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-        .map(str::to_string)
-        .collect();
+    let mut words: Vec<String> = Vec::new();
+    for filename in [crate::config_files::SECRETS_FILENAME, SECRET_WORDS_FILENAME] {
+        let path = state_dir.join(filename);
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        words.extend(
+            text.lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string),
+        );
+    }
     words.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     words.dedup();
     words

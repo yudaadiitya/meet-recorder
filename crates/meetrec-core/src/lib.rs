@@ -2,6 +2,7 @@
 
 pub mod assist;
 pub mod audio;
+pub mod config_files;
 pub mod doctor;
 pub mod export;
 pub mod history;
@@ -12,6 +13,7 @@ pub mod paths;
 pub mod pipeline;
 pub mod redact;
 pub mod routines;
+pub mod schedule;
 pub mod search;
 pub mod session;
 pub mod settings;

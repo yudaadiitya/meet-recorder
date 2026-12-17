@@ -129,7 +129,28 @@ export interface Settings {
   summary_language: string;
   stt_language: string | null;
   ui_language: string | null;
+  calendar_ics_path: string | null;
   voice_suggest: boolean | null;
+}
+
+export interface CalendarEvent {
+  uid: string;
+  title: string;
+  start: string;
+  end: string | null;
+  start_display: string;
+  attendees: string[];
+  location: string | null;
+  url: string | null;
+}
+
+export interface McpConfigPayload {
+  mcpServers: {
+    meetrecorder: {
+      command: string;
+      args: string[];
+    };
+  };
 }
 
 export interface ModelStatus {
@@ -247,9 +268,9 @@ export const api = {
     if (!isTauri()) return [];
     return invoke("search_library", { query, days: 90, includePrivate: false });
   },
-  async listAttention(): Promise<ActionItemRow[]> {
+  async listAttention(includeDone = false, days = 30): Promise<ActionItemRow[]> {
     if (!isTauri()) return [];
-    return invoke("list_attention", { days: 30, includeDone: false, includePrivate: false });
+    return invoke("list_attention", { days, includeDone, includePrivate: false });
   },
   async askAi(question: string): Promise<AskResult> {
     return invoke("ask_ai", { question, days: 60, includePrivate: false });
@@ -287,6 +308,7 @@ export const api = {
         summary_language: "en",
         stt_language: "auto",
         ui_language: null,
+        calendar_ics_path: null,
         voice_suggest: false,
       };
     }
@@ -398,5 +420,36 @@ export const api = {
   },
   async runRoutines(meetingId: string): Promise<RoutineRunReport> {
     return invoke("run_routines_cmd", { meetingId });
+  },
+  async getSecretsText(): Promise<string> {
+    if (!isTauri()) return "";
+    return invoke("get_secrets_text");
+  },
+  async saveSecretsText(content: string): Promise<void> {
+    return invoke("save_secrets_text", { content });
+  },
+  async getVocabularyText(): Promise<string> {
+    if (!isTauri()) return "";
+    return invoke("get_vocabulary_text");
+  },
+  async saveVocabularyText(content: string): Promise<void> {
+    return invoke("save_vocabulary_text", { content });
+  },
+  async getMcpConfig(): Promise<McpConfigPayload> {
+    if (!isTauri()) {
+      return {
+        mcpServers: {
+          meetrecorder: {
+            command: "meetrec",
+            args: ["mcp"],
+          },
+        },
+      };
+    }
+    return invoke("get_mcp_config");
+  },
+  async listUpcomingSchedule(days = 7): Promise<CalendarEvent[]> {
+    if (!isTauri()) return [];
+    return invoke("list_upcoming_schedule", { days });
   },
 };
